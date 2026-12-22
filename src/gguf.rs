@@ -468,7 +468,12 @@ impl Gguf {
         // A cut-off download keeps a valid header; catch it here, not as a slice panic in `bytes`.
         for t in tensors.values() {
             let Ok(ty) = GgmlType::from_u32(t.ty) else { continue };  // Weights::validate reports it
-            let n = t.dims.iter().skip(1).try_fold(ty.row_bytes(t.dims.first().copied().unwrap_or(0)) as u64, |a, &d| a.checked_mul(d));
+            let Some(&ne0) = t.dims.first() else { bail!("{}: tensor {} has no dimensions", path.display(), t.name) };
+            let block = ty.block_elems() as u64;
+            if ne0 % block != 0 {
+                bail!("{}: tensor {} has {ne0} values per row, not a multiple of the {} block of {}", path.display(), t.name, block, ty.name());
+            }
+            let n = t.dims.iter().skip(1).try_fold(ty.row_bytes(ne0) as u64, |a, &d| a.checked_mul(d));
             if n.and_then(|n| n.checked_add(t.offset)).is_none_or(|e| e > (mmap.0.len() as u64).saturating_sub(data_offset as u64)) {
                 bail!("{}: GGUF truncated (tensor {} lies past the end of the file; re-download it)", path.display(), t.name);
             }
