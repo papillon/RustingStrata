@@ -82,7 +82,7 @@ pub(crate) mod dev {
         [4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk].iter().map(|s| s.next_multiple_of(16)).sum()
     }
     pub(crate) struct Part {
-        pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, y: Buf, stage: Buf, bytes: usize,
+        pub(crate) be: Box<dyn Backend>, ts: Vec<GpuTensor>, x: Buf, pub(crate) y: Buf, stage: Buf, bytes: usize,
         pub(crate) budget: usize, room: usize, device: usize, hits: u64, fills: u64,
         /// `sections`' scratch: grow-only, reused by every call (an allocation, memset and free a call cost ~0.3 ms
         /// a decode token).
