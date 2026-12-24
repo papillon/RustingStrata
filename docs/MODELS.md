@@ -286,8 +286,17 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
 - The UD-IQ2_XXS GGUF was tested on an RTX 3060 with CUDA and Vulkan. The Q4_K_M file was run on an RX 9070 XT with Vulkan and HIP.
 - A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 values an E4M3 value
   times one power of two) is repacked at load as MXFP8, 33 bytes a block instead of 64, bit-exact or not at all; a
-  matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes. CPU and
-  Vulkan only (CUDA and HIP have no MXFP8 kernels); `STRATA_NEMO_NOFP8=1` turns it off.
+  matrix with one block off the grid stays BF16. With `STRATA_VERBOSE=1` a line gives the count and sizes.
+  `STRATA_NEMO_NOFP8=1` turns the load-time repack off.
+- A converted GGUF can carry the matrices already as MXFP8: `tools/convert_nemochonk_mxfp8.py INPUT.gguf OUTPUT.gguf`
+  follows Basalt's tensor selection and rounding (the own-scale head and DeltaProduct projections, original-scale
+  checkpoint precision for attention, shared experts, dense MLPs, indexer queries and the MTP projection), keeps the
+  routed experts bit for bit and leaves the original model untouched. `--dry-run` prints the plan and names tensors
+  whose source scales are missing; `--verify` checks an output against the source and the deterministic plan. Matrices
+  off the FP8 grid with missing original scales need `--allow-own-scales` (the named own-scale profile). The file
+  stores RustingStrata's own ggml type 141 (one E8M0 scale byte then 32 E4M3 code bytes per 32 values), not upstream
+  ggml or Basalt's type 46, so llama.cpp cannot read it. The loader uses stored MXFP8 as is; CPU and Vulkan only (CUDA
+  and HIP refuse MXFP8 at load).
 
 On CUDA, `STRATA_NEMO_CUDA_MOE=1` runs the clamped squared ReLU between the expert projections on the GPU.
 It also enables grouped GPU experts for prompt chunks. GPU rounding can change the selected tokens.
