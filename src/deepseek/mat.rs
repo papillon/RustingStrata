@@ -3018,6 +3018,53 @@ pub(crate) mod dev {
             // MXFP4 experts on 8-bit float cooperative matrices (`moe_f8`) where the device has them, the rows as two
             // E4M3 parts (hi + lo); elsewhere the int8 GEMM (`gemm`).
             let f8 = moe_f8(&*p.be, &ups[0], &downs[0]);
+            // A decode token whose experts are all in VRAM: an address table and one GEMV a side (`nemo_experts_1_f8`)
+            // from the quantized latent, instead of `moe_f8`'s 16-row tiles of which one row is live.
+            // `STRATA_NEMO_EXPERT_GEMV=1` enables it (A/B).
+            if f8 && nt == 1 && at.is_none() && std::env::var_os("STRATA_NEMO_EXPERT_GEMV").is_some()
+                && ups.iter().chain(downs).all(|m| m.gpu.is_some() && m.gpu != Some(STAGED))
+                && pairs.iter().all(|v| v.len() == 1 && v[0].0 == 0 && v[0].1 < k)
+            {
+                EXPERT_GEMV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tab: Vec<u64> = ups.iter().chain(downs).map(|m| self.tensor(m.gpu.unwrap()).ptr).collect();
+                let (mut wts, mut inv) = (vec![0f32; k], vec![0i32; k]);
+                for (i, v) in pairs.iter().enumerate() { (wts[v[0].1], inv[v[0].1]) = (v[0].2, i as i32); }
+                let (sb, o) = sections(p, &[8 * 2 * ne, 4 * k, 4 * k, 4, 2 * uc, 2 * ne * ur, 4 * ne, 2 * ne * ur, 4 * ne * nl,
+                    if out.is_some() { 0 } else { 4 * nl }])?;
+                let sa = |i: usize| sb.addr() + o[i] as u64;
+                let xb = match x { Rows::Host(x) if x.len() > p.x.len() / 4 => Some(p.be.alloc(4 * x.len()).ok()?), _ => None };
+                let xa = match x { Rows::Host(_) => xb.as_ref().unwrap_or(&p.x).addr(), Rows::Dev { addr, .. } => addr };
+                if let Rows::Host(x) = x { p.be.put(x, xb.as_ref().unwrap_or(&p.x), 0).ok()?; }
+                p.be.put(&tab, &sb, 0).ok()?;
+                p.be.put(&wts, &sb, o[1] / 4).ok()?;
+                p.be.put(&inv, &sb, o[2] / 4).ok()?;
+                let sum = out.map_or(sa(9), |b| b.addr());
+                p.be.memset(&Buf::new(sum, 4 * nl, out.cloned().unwrap_or_else(|| sb.clone()))).ok()?;
+                let t1 = std::time::Instant::now();
+                let ran = (|| -> Option<()> {
+                    p.be.quant_f8(xa, uc, false, 0, uc, 1, sa(4), 2 * uc, sa(3)).ok()?;
+                    p.be.nemo_experts_1_f8(ur, uc, sb.addr(), ne, sa(4), sa(3), sa(5), true, false, lim).ok()?;
+                    p.be.quant_f8(sa(5), ur, true, 0, ur, ne, sa(7), 2 * ur, sa(6)).ok()?;
+                    p.be.nemo_experts_1_f8(dr, dc, sb.addr() + 8 * ne as u64, ne, sa(7), sa(6), sa(8), false, true, lim).ok()?;
+                    p.be.moe_combine_seq(sum, sa(8), sa(1), sa(2), k, 0, 0, nl, 1).ok()?;
+                    Some(())
+                })();
+                if ran.is_some() {
+                    let t2 = std::time::Instant::now();
+                    if out.is_some() {
+                        RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        RELU2_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        return Some(vec![]);
+                    }
+                    trip();
+                    let y = p.be.get(&sb, o[9] / 4, nl).ok()?;
+                    let t3 = std::time::Instant::now();
+                    RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    RELU2_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    return Some(y);
+                }
+            }
             // Device tables: per unit its up tiles, then its down tiles [weights, first pair | pairs << 32] (pairs counted
             // from the unit's first); per pair its token; per unit and (token, slot) the router weight and the pair in the
             // unit (weight 0: another unit's). With `moe_f8` an expert of at least 512 pairs takes tiles of 256 rows
@@ -4382,6 +4429,8 @@ pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {
 /// Expert cache lookups since the last PROF print: [hit, miss].
 /// GPU readbacks (each one waits for the queue): the round trips STRATA_DS_PROF reports.
 pub static RELU2_T: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Calls of the decode experts' address-table kernel (`nemo_experts_1_f8`), for tests and `STRATA_DS_PROF`.
+pub static EXPERT_GEMV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];

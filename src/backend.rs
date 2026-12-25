@@ -484,6 +484,11 @@ pub trait Backend: Send {
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
+    /// Two `gemvn` of the same float-x type and columns on one x in one launch (`Ok(true)`), else nothing (`Ok(false)`).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_f2(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _x_stride: usize, _ya: u64, _yb: u64, _ya_stride: usize, _yb_stride: usize, _nt: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
     /// weight block is read once for all nt.
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
@@ -674,6 +679,45 @@ pub trait Backend: Send {
     }
     /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
     fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
+    /// NemoChonk's routed experts of one decode token on E4M3 activations (`quant_f8`'s rows and scales): `ne` experts
+    /// whose `rows` x `cols` MXFP4 matrices sit at the device addresses in `tab` (ups, then downs, `u64` each). `x`: the
+    /// quantized rows (hi then lo, `2 * cols` bytes a row), slot j's row when `per_slot`, else row 0, with its scale at
+    /// `s`; act 1 writes the clamped squared ReLU (`lim`) as halves into `y` (`ne` x `rows`), else floats.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_1_f8(&self, _rows: usize, _cols: usize, _tab: u64, _ne: usize, _x: u64, _s: u64, _y: u64, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_experts_1_f8 not implemented", self.name())
+    }
+    /// Whether NemoChonk's decode token with the experts chosen on the card runs here (`nemo_moe_lookup`,
+    /// `nemo_experts_1_f8_dev`, `nemo_moe_combine`).
+    fn nemo_dev_route_ok(&self) -> bool { false }
+    /// NemoChonk's per-layer expert table lookup of a decode token chosen on the card: `ids`, `wts` (k each) index
+    /// `tab` (2 u64 addresses an expert: up, down) and `res` (resident flag a expert); the results go to `slots` (the
+    /// flag, -1 for the CPU) and `wh` (the weight of card experts, else 0) and into the layer's mailbox `mb` (with the
+    /// latent, `nl` floats at `h_off`, when any expert missed, then REQ raised with `seq`). Each missed expert counts in
+    /// `miss` (n_expert counters).
+    /// `ink_route` and `nemo_moe_lookup` in one launch for one or two rows.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_route(&self, _logits: u64, _bias: u64, _tab: u64, _res: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _lat: u64,
+                      _mb: u64, _miss: u64, _k: usize, _n_expert: usize, _nl: usize, _h_off: usize, _y_off: usize, _seq: u32, _rows: usize,
+                      _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_route not implemented", self.name())
+    }
+    /// NemoChonk's routed experts of a decode token with the picks on the device: k picks (workgroup y), the expert id
+    /// at `ids[j]`, its address from the layer's table `tab[2 * id + side]` (side 0 in the up table, 1 the down one),
+    /// skipped when `slots[j] < 0` (CPU). Otherwise as `nemo_experts_1_f8`: `x`/`s` the E4M3 rows and scales, y
+    /// `k` rows of `rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_1_f8_dev(&self, _rows: usize, _cols: usize, _tab: u64, _ids: u64, _slots: u64, _k: usize, _x: u64, _s: u64, _y: u64,
+                             _side: u32, _act: bool, _per_slot: bool, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_experts_1_f8_dev not implemented", self.name())
+    }
+    /// NemoChonk's MoE combine of a decode token with the picks on the device: `x` = sum_j `wh[j]` * `ye[j]` plus the
+    /// CPU worker's sum from `mb` (`y_off` words on) when a pick has `slots[j] < 0`; waits for the worker's DONE
+    /// (`seq`) only then, raising the error word when the worker aborted (`abort` word).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine(&self, _x: u64, _ye: u64, _wh: u64, _slots: u64, _mb: u64, _abort: u64, _k: usize, _nl: usize, _y_off: usize, _seq: u32, _rows: usize, _rnorm: u64, _latout: u64, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_combine not implemented", self.name())
+    }
     /// Hy4 flash attention with compressed KV (512+64), rotated queries (192+64)
     /// and one sink per head. idx holds nt+1 absolute offsets followed by row
     /// numbers, between 1 and 2048 per token. Output is [nt, nh, 512].

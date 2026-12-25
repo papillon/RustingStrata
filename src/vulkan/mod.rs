@@ -57,6 +57,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2", include_bytes!("spv/gemmi_s2.spv")),
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
+    ("gemv_f2", include_bytes!("spv/gemv_f2.spv")),
     ("gemv_f8", include_bytes!("spv/gemv_f8.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
@@ -126,6 +127,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
+    ("nemo_moe_f8", include_bytes!("spv/nemo_moe_f8.spv")),
+    ("nemo_moe_f8_dev", include_bytes!("spv/nemo_moe_f8_dev.spv")),
+    ("nemo_moe_route", include_bytes!("spv/nemo_moe_route.spv")),
+    ("nemo_moe_combine", include_bytes!("spv/nemo_moe_combine.spv")),
     ("idx_score_dec", include_bytes!("spv/idx_score_dec.spv")),
     ("attn_sel_wide", include_bytes!("spv/attn_sel_wide.spv")),
     ("attn_sel_cm", include_bytes!("spv/attn_sel_cm.spv")),
@@ -2411,6 +2416,15 @@ impl Backend for Vk {
         self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_f2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, ya: u64, yb: u64, ya_stride: usize, yb_stride: usize, nt: usize) -> anyhow::Result<bool> {
+        if a.ty != b.ty || a.ty == GgmlType::MXFP8Tiles || a.cols != b.cols || !a.ty.float_x() || a.rows >= 4096 || b.rows >= 4096 { return Ok(false); }
+        let spec = [&self.wspec(a.ty)[..], &[nt as u32], &[32u32]].concat();
+        self.run("gemv_f2", &spec, [a.rows + b.rows, 1, 1], &[&a.ptr, &b.ptr, &x, &ya, &yb,
+            &(x_stride as u32), &(ya_stride as u32), &(yb_stride as u32), &(a.cols as u32), &(a.rows as u32), &(b.rows as u32),
+            &a.scale, &b.scale, &(a.rows as u32)])?;
+        Ok(true)
+    }
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> { self.gemvq(w, x, 0, 0, y, 0, 1) }
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
@@ -2594,6 +2608,42 @@ impl Backend for Vk {
         let (act, lim) = (lim.is_some() as u32, lim.unwrap_or(0.0));
         let args: [&dyn Arg; 11] = [&tiles, &x, &s, &xrow, &y, &(xs as u32), &(ys as u32), &(rows as u32), &((cols / 64) as u32), &act, &lim];
         self.run(if big { "moe_f8_256" } else { "moe_f8" }, &[], [rows.div_ceil(128), n_tiles, 1], &args)
+    }
+    fn nemo_experts_1_f8(&self, rows: usize, cols: usize, tab: u64, ne: usize, x: u64, s: u64, y: u64, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
+        ensure!(self.moe_f8_ok() && cols % 64 == 0 && rows % 8 == 0 && ne > 0 && ne <= 65535, "nemo_experts_1_f8: {rows} x {cols}, {ne} experts");
+        self.run("nemo_moe_f8", &[], [rows.div_ceil(8), ne, 1], &[&tab, &x, &s, &y, &(rows as u32), &(cols as u32), &(per_slot as u32), &(act as u32), &lim])
+    }
+    fn nemo_dev_route_ok(&self) -> bool { self.moe_f8_ok() }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_route(&self, logits: u64, bias: u64, tab: u64, res: u64, ids: u64, wts: u64, slots: u64, wh: u64, lat: u64,
+                      mb: u64, miss: u64, k: usize, n_expert: usize, nl: usize, h_off: usize, y_off: usize, seq: u32, rows: usize,
+                      scale: f32) -> anyhow::Result<()> {
+        ensure!(rows >= 1 && rows <= 2 && n_expert <= 512 && k > 0 && k <= 32 && k * rows <= 32 && nl % 4 == 0,
+            "nemo_moe_route: {n_expert} experts, top {k} x {rows} rows, latent {nl}");
+        self.run("nemo_moe_route", &[], [1, 1, 1], &[&logits, &bias, &tab, &res, &ids, &wts, &slots, &wh, &lat, &mb, &miss,
+            &(k as u32), &(n_expert as u32), &(nl as u32), &(h_off as u32), &(y_off as u32), &seq, &(rows as u32), &scale])
+    }
+    fn nemo_experts_1_f8_dev(&self, rows: usize, cols: usize, tab: u64, ids: u64, slots: u64, k: usize, x: u64, s: u64, y: u64,
+                             side: u32, act: bool, per_slot: bool, lim: f32) -> anyhow::Result<()> {
+        ensure!(self.moe_f8_ok() && cols % 64 == 0 && rows % 8 == 0 && k > 0 && k <= 65535, "nemo_experts_1_f8_dev: {rows} x {cols}, {k} picks");
+        // The kernel's workgroup is 8 warps of 4 rows each; `split` warps take the same rows and share the column
+        // blocks (summed in shared memory) so that a shape with few rows (a down GEMV) still fills the card.
+        const R: usize = 4;
+        let nb = cols / 32;
+        let mut split = 1usize;
+        // Few rows (an expert's down GEMV) make a grid too small to hide memory latency: split the columns over
+        // warps, as long as there are blocks for them, until the picks have enough warps.
+        while split < 8 && (rows / R) * split * k < 4096 && nb >= 8 * split { split *= 2; }
+        let rows_per_wg = (8 / split) * R;
+        self.run("nemo_moe_f8_dev", &[], [rows.div_ceil(rows_per_wg), k, 1], &[&tab, &ids, &slots, &x, &s, &y,
+            &(rows as u32), &(cols as u32), &side, &(per_slot as u32), &(act as u32), &lim, &(split as u32)])
+    }
+    fn nemo_moe_combine(&self, x: u64, ye: u64, wh: u64, slots: u64, mb: u64, abort: u64, k: usize, nl: usize, y_off: usize, seq: u32, rows: usize,
+                        rnorm: u64, latout: u64, eps: f32) -> anyhow::Result<()> {
+        ensure!(k > 0 && k <= 32 && rows >= 1, "nemo_moe_combine: top {k}, {rows} rows");
+        let err = self.0.st().err.3;
+        self.run("nemo_moe_combine", &[], [rows, 1, 1], &[&x, &ye, &wh, &slots, &mb, &abort, &err,
+            &(k as u32), &(nl as u32), &(y_off as u32), &seq, &(rows as u32), &rnorm, &latout, &eps])
     }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
