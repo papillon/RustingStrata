@@ -2844,6 +2844,11 @@ pub(crate) mod dev {
         pub fn relu2_stream_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize, lim: f32, out: &Buf) -> Option<()> {
             self.relu2_core(ups, downs, pairs, None, Rows::Dev { addr: x, nt }, k, lim, Some(out), None).map(|_| ())
         }
+        /// `relu2_stream` with host activations and device sums, without reading the routed sum back.
+        #[allow(clippy::too_many_arguments)]
+        pub fn relu2_stream_host_out(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32, out: &Buf) -> Option<()> {
+            self.relu2_core(ups, downs, pairs, None, Rows::Host(x), k, lim, Some(out), None).map(|_| ())
+        }
         /// `relu2_stream_dev` with each expert's (up, down) weights at the device addresses `at` on the first GPU (its VRAM
         /// slot or a prompt's staging), the matrices `ups` and `downs` giving only their shapes: nothing is staged here.
         #[allow(clippy::too_many_arguments)]
@@ -3171,11 +3176,29 @@ pub(crate) mod dev {
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
             p.be.put(xr, &p.x, 0).ok()?;
             p.be.put(xc, &p.x, xr.len()).ok()?;
-            let (xa, ya) = (p.x.addr(), p.y.addr());
+            let xa = p.x.addr();
+            self.nemo_moe_in_queued(&ts, owned, (ng, nl, nu, nd), xa, xa + 4 * xr.len() as u64, lim)
+        }
+        /// `nemo_moe_in` on inputs already on the first GPU: the routed row at device address `xr`, the conditioned row at
+        /// `xc`. The same single readback, no upload.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_moe_in_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64, lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let p = self.parts.first()?;
+            let all = [*gate, *lat, *up_sh, *down_sh];
+            if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (ng, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
+            if ng + nl + nu + nd > p.y.len() / 4 { return None; }
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            self.nemo_moe_in_queued(&ts, owned, (ng, nl, nu, nd), xr, xc, lim)
+        }
+        fn nemo_moe_in_queued(&self, ts: &[GpuTensor], owned: Buf, rows: (usize, usize, usize, usize), xr: u64, xc: u64, lim: f32) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let p = self.parts.first()?;
+            let (ng, nl, nu, nd) = rows;
+            let ya = p.y.addr();
             let y = |i: usize| ya + 4 * i as u64;
-            p.be.gemv(&ts[0], xa, y(0)).ok()?;
-            p.be.gemv(&ts[1], xa, y(ng)).ok()?;
-            p.be.gemv(&ts[2], xa + 4 * xr.len() as u64, y(ng + nl)).ok()?;
+            p.be.gemv(&ts[0], xr, y(0)).ok()?;
+            p.be.gemv(&ts[1], xr, y(ng)).ok()?;
+            p.be.gemv(&ts[2], xc, y(ng + nl)).ok()?;
             p.be.relu_sqr(y(ng + nl), nu, lim).ok()?;
             p.be.gemv(&ts[3], y(ng + nl), y(ng + nl + nu)).ok()?;
             trip();

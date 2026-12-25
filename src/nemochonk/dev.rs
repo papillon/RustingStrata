@@ -32,6 +32,17 @@ pub(super) struct NemoDev {
     pub upd: Buf,
     /// Hidden row of a dense FFN on the device (`ffn_dense`).
     pub hid: Buf,
+    /// Routed sum and normalized latent of one decode token; shared expert down row stays separate.
+    pub sums: Buf,
+    pub latent: Buf,
+    pub shared: Buf,
+    /// Router logits (`0..n_expert`) and latent of the pre-mixer router input, read back together.
+    pub moe_in: Buf,
+    /// Up rows of the shared expert before the clamped squared ReLU.
+    pub shup: Buf,
+    /// Host-visible copy of the router logits and latent (`STRATA_NEMO_MARK_READ`): the card writes it, the host reads
+    /// it after the submit mark without another queue wait.
+    pub moe_hm: Option<(Buf, usize)>,
     pub q: Buf,
     pub k: Buf,
     pub v: Buf,
@@ -161,6 +172,119 @@ impl NemoDev {
         drop(owned);
         Some(())
     }
+
+    /// Router logits and latent of the layer's pre-mixer router input (in `fin[n..]`), queued, read back in one trip.
+    /// None unless both matrices are in VRAM on the first GPU and the buffers hold them.
+    pub fn moe_route_lat(&self, d: &Dev, gate: &Mat, lat: &Mat) -> Option<(Vec<f32>, Vec<f32>)> {
+        let p = &d.parts[0];
+        if !resident(d, &[gate, lat]) { return None; }
+        let (ng, nl) = (gate.rows, lat.rows);
+        if self.moe_in.len() < 4 * (ng + nl) { return None; }
+        let (owned, ts) = d.tensors(p, &[&[*gate, *lat][..]])?;
+        let (xr, y) = (Self::a(&self.fin) + 4 * self.n as u64, Self::a(&self.moe_in));
+        p.be.gemv(&ts[0], xr, y).ok()?;
+        p.be.gemv(&ts[1], xr, y + 4 * ng as u64).ok()?;
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        let v = p.be.get::<f32>(&self.moe_in, 0, ng + nl).ok()?;
+        drop(owned);
+        let latent = v[ng..].to_vec();
+        Some((v[..ng].to_vec(), latent))
+    }
+
+    /// The device address of the latent `moe_route_lat` wrote.
+    pub fn moe_lat_at(&self, gate_rows: usize) -> u64 { Self::a(&self.moe_in) + 4 * gate_rows as u64 }
+
+    /// `moe_route_lat` without a queue wait: the gemvs write `moe_in`, a device-to-device copy puts it into the
+    /// host-visible memory, and `kick_signal` returns the mark to wait for; the caller queues the mixer and kicks it
+    /// before `moe_route_lat_take`, so the card runs the mixer while the host waits for the mark.
+    pub fn moe_route_lat_mark(&self, d: &Dev, gate: &Mat, lat: &Mat) -> Option<crate::backend::HostSignal> {
+        let p = &d.parts[0];
+        if !resident(d, &[gate, lat]) { return None; }
+        let (ng, nl) = (gate.rows, lat.rows);
+        let (hm, _) = self.moe_hm.as_ref()?;
+        if self.moe_in.len() < 4 * (ng + nl) || hm.len() < 4 * (ng + nl) { return None; }
+        let (owned, ts) = d.tensors(p, &[&[*gate, *lat][..]])?;
+        let (xr, y) = (Self::a(&self.fin) + 4 * self.n as u64, Self::a(&self.moe_in));
+        p.be.gemv(&ts[0], xr, y).ok()?;
+        p.be.gemv(&ts[1], xr, y + 4 * ng as u64).ok()?;
+        p.be.dtod(&self.moe_in, 0, hm, 0, 4 * (ng + nl)).ok()?;
+        let m = be(d).kick_signal().ok()??;
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        drop(owned);
+        Some(m)
+    }
+
+    /// Wait for `moe_route_lat_mark`'s mark and read the logits and latent out of the host-visible copy.
+    pub fn moe_route_lat_take(&self, d: &Dev, gate_rows: usize, lat_rows: usize, m: crate::backend::HostSignal) -> Option<(Vec<f32>, Vec<f32>)> {
+        be(d).signal_waiter()?(m).ok()?;
+        let (_, ptr) = self.moe_hm.as_ref()?;
+        // SAFETY: the mark is up (the copy is done and made visible to host reads by `kick_signal`), and `moe_hm` is
+        // owned by this model for its lifetime.
+        let v = unsafe { std::slice::from_raw_parts(*ptr as *const f32, gate_rows + lat_rows) }.to_vec();
+        let latent = v[gate_rows..].to_vec();
+        Some((v[..gate_rows].to_vec(), latent))
+    }
+
+    /// Submit the ops queued so far without waiting (`Backend::kick`).
+    pub fn kick(&self, d: &Dev) -> Option<()> { be(d).kick().ok() }
+
+    /// The shared expert's down row from the post-mixer block input at its device address `xc`, queued: `up_sh`, the
+    /// clamped squared ReLU, `down_sh` into `shared`. None unless both matrices are in VRAM on the first GPU.
+    pub fn moe_shared(&self, d: &Dev, up_sh: &Mat, down_sh: &Mat, xc: u64, lim: f32) -> Option<()> {
+        let p = &d.parts[0];
+        if !resident(d, &[up_sh, down_sh]) || down_sh.cols != up_sh.rows { return None; }
+        let (nu, nd) = (up_sh.rows, down_sh.rows);
+        if self.shup.len() < 4 * nu || self.shared.len() < 4 * nd { return None; }
+        let (owned, ts) = d.tensors(p, &[&[*up_sh, *down_sh][..]])?;
+        p.be.gemv(&ts[0], xc, Self::a(&self.shup)).ok()?;
+        p.be.relu_sqr(Self::a(&self.shup), nu, lim).ok()?;
+        p.be.gemv(&ts[1], Self::a(&self.shup), Self::a(&self.shared)).ok()?;
+        drop(owned);
+        Some(())
+    }
+
+    /// Zero the routed sum row (a token whose routed experts all run on the CPU).
+    pub fn moe_sums_zero(&self, d: &Dev) -> Option<()> { be(d).memset(&self.sums).ok() }
+
+    /// `ffn_moe_tail` when the shared expert's down row is already on the card in `shared` (`moe_shared`).
+    pub fn ffn_moe_tail_card(&self, d: &Dev, il: usize, lat_up: &Mat, cpu: &[f32], eps: f32) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        let p = &d.parts[0];
+        if !resident(d, &[lat_up]) || cpu.len() != lat_up.cols || self.sums.len() < 4 * cpu.len() || self.shared.len() < 4 * self.n { return None; }
+        let (owned, ts) = d.tensors(p, &[&[*lat_up][..]])?;
+        let b = &*p.be;
+        b.put(cpu, &self.latent, 0).ok()?;
+        b.add(Self::a(&self.sums), Self::a(&self.latent), cpu.len()).ok()?;
+        b.rms_norm(Self::a(&self.sums), cpu.len(), Self::a(f.rnorm.as_ref()?), Self::a(&self.latent), cpu.len(), cpu.len(), 1, eps).ok()?;
+        b.gemv(&ts[0], Self::a(&self.latent), Self::a(&self.upd)).ok()?;
+        b.add(Self::a(&self.upd), Self::a(&self.shared), self.n).ok()?;
+        b.nemo_write(Self::a(&self.xs), f.hc.mix(), f.hc.write(), Self::a(&self.upd), self.n).ok()?;
+        drop(owned);
+        Some(())
+    }
+
+    /// Whether layer `il` has its FFN buffers on the device (a norm and, on MoE layers, the routed norm).
+    pub fn has_ffn(&self, il: usize) -> bool { self.layers.get(il).and_then(|l| l.ffn.as_ref()).is_some_and(|f| f.rnorm.is_some()) }
+
+    /// Add the CPU experts to the routed sum left by the GPU experts, normalize, project and write the streams.
+    /// `sums` already contains the weighted GPU rows; only the CPU contribution and shared row cross to the card.
+    pub fn ffn_moe_tail(&self, d: &Dev, il: usize, lat_up: &Mat, cpu: &[f32], shared: &[f32], eps: f32) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        let p = &d.parts[0];
+        if !resident(d, &[lat_up]) || cpu.len() != lat_up.cols || shared.len() != self.n || self.sums.len() < 4 * cpu.len() { return None; }
+        let (owned, ts) = d.tensors(p, &[&[*lat_up][..]])?;
+        let b = &*p.be;
+        b.put(cpu, &self.latent, 0).ok()?;
+        b.add(Self::a(&self.sums), Self::a(&self.latent), cpu.len()).ok()?;
+        b.rms_norm(Self::a(&self.sums), cpu.len(), Self::a(f.rnorm.as_ref()?), Self::a(&self.latent), cpu.len(), cpu.len(), 1, eps).ok()?;
+        b.gemv(&ts[0], Self::a(&self.latent), Self::a(&self.upd)).ok()?;
+        b.put(shared, &self.shared, 0).ok()?;
+        b.add(Self::a(&self.upd), Self::a(&self.shared), self.n).ok()?;
+        b.nemo_write(Self::a(&self.xs), f.hc.mix(), f.hc.write(), Self::a(&self.upd), self.n).ok()?;
+        drop(owned);
+        Some(())
+    }
+
     /// The FFN's output of layer `il` goes up and into the streams (queued).
     pub fn ffn_out(&self, d: &Dev, il: usize, upd: &[f32]) -> Option<()> {
         let f = self.layers[il].ffn.as_ref()?;
