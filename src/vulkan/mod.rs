@@ -61,6 +61,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
+    ("hc_norm", include_bytes!("spv/hc_norm.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
@@ -1191,7 +1192,8 @@ impl Vk {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
         }
-        if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
+        // quant_xq and hc_norm write the shared quantized-x buffer: ordered even in a batch.
+        if !st.batch || name == "quant_xq" || name == "hc_norm" { self.0.barrier(cb, false); }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = match (name, spec.get(1).copied()) {
                 ("gemv_q", Some(11)) => "gemv_q:Q3_K",
@@ -1432,6 +1434,33 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 }
 
 #[allow(unused_variables)]
+
+impl Vk {
+    /// One `hc_norm` launch (hc x nt workgroups) for the write, the norms and, with `xq` not 0, the quantization of the
+    /// normed streams into `xq` as `quant_xq` would (`Backend::hc_norm_xq`); mHC streams and a clear without ticket
+    /// counter run hc_write first, and a width the kernel does not quantize runs `quant_xq` after it.
+    fn hc_norm_q(&self, r: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, eps: f32, pre: Option<(u64, u64, bool, u64)>, xq: u64) -> anyhow::Result<()> {
+        let (mut out, inj, clear, cnt) = pre.unwrap_or_default();
+        let d = (hc & 0xff) * n;
+        if hc > 0xff {
+            if out != 0 { self.hc_write(r, out, inj, n, hc, nt, clear)?; }
+            for s in 0..hc & 0xff {
+                let o = 4 * (s * n) as u64;
+                self.rms_norm(r + o, hc * n, w + o, xn + o, hc * n, n, nt, eps)?;
+            }
+            return if xq != 0 { self.quant_xq(xn, d, d, nt, xq) } else { Ok(()) };
+        }
+        if out != 0 && clear && cnt == 0 {
+            self.hc_write(r, out, inj, n, hc, nt, clear)?;
+            out = 0;
+        }
+        let q = if n % 256 == 0 { xq } else { 0 };
+        self.run("hc_norm", &[self.0.llama], [hc, nt, 1], &[&r, &out, &inj, &w, &xn, &q, &cnt, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
+        if xq != 0 && q == 0 { self.quant_xq(xn, d, d, nt, xq)?; }
+        Ok(())
+    }
+}
+
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
@@ -2307,8 +2336,24 @@ impl Backend for Vk {
     }
     fn hc_silu(&self, x: u64, sc: f32, n: usize) -> anyhow::Result<()> { self.run("hc_silu", &[], [n.div_ceil(256), 1, 1], &[&x, &sc, &(n as u32)]) }
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
-        self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
+        self.run("hc_mix", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32), &0u64])
     }
+    // hc_mix_q, rms_norm_streams and hc_write_norm fused as on CUDA/HIP, with the unfused kernels' bits. Qwen4-35B-A3B
+    // decode on an RX 9070 XT (with hc_norm_q's quantization): 1738 -> 1247 launches a token, ~1.3 us each.
+    fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
+        if xq == 0 || hc & 0x100 != 0 || n % 32 != 0 {
+            self.hc_mix(xn, g, out, n, hc, nt)?;
+            return if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) };
+        }
+        self.run("hc_mix", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32), &xq])
+    }
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
+        self.hc_norm_q(x, w, out, n, hc, nt, eps, None, xq)
+    }
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
+        self.hc_norm_q(r, w, xn, n, hc, nt, eps, Some((out, inj, clear, cnt)), xq)
+    }
+    fn hc_norm_xq(&self, n: usize) -> bool { n % 32 == 0 }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
     }

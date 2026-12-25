@@ -1,0 +1,60 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// rms_norm_streams, and with out not null hc_write_norm (plain streams), in one launch with the bits of the unfused
+// kernels. Workgroup (c, t) = stream c of token t, the row of n at r + (t hc + c) n:
+// - out not null: r[t][c] += out[t] * 2 sigmoid(inj[t hc + c] / hc) as hc_write adds it; with clear, the last
+//   workgroup of token t to finish clears out[t] (ticket counter cnt[t], which it puts back to 0).
+// - xn[t][c] = rmsnorm(r[t][c]) * w[c] as rms_norm computes it; with q not null also quantized into q as quant_xq
+//   quantizes the nt rows of hc n of xn.
+layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 xn; U32 q; U32 cnt; uint n; uint hc; uint clear; float eps; } p;
+shared uint ticket;
+void main() {
+    uint c = gl_WorkGroupID.x, t = gl_WorkGroupID.y, row = t * p.hc + c, xo = row * p.n;
+    float s = 0.0;
+    uint i = gl_LocalInvocationID.x;
+    if (uint64_t(p.out_) != 0) {
+        uint ob = t * p.n;
+        // As rms_norm's res path: each invocation reads back only its own r below; quant_x reads others'.
+        // precise: rounded product then sum, as hc_write's += compiles (not contracted to an fma).
+        for (; i + 768 < p.n; i += 1024) {
+            precise float v[4];
+            [[unroll]] for (uint j = 0; j < 4; j++)
+                v[j] = p.r.v[xo + i + 256 * j] + p.out_.v[ob + i + 256 * j] * (2.0 * sigmoid(fdiv(p.inj.v[row], float(p.hc))));
+            [[unroll]] for (uint j = 0; j < 4; j++) { p.r.v[xo + i + 256 * j] = v[j]; s += v[j] * v[j]; }
+        }
+        for (; i < p.n; i += 256) {
+            precise float a = p.r.v[xo + i] + p.out_.v[ob + i] * (2.0 * sigmoid(fdiv(p.inj.v[row], float(p.hc))));
+            p.r.v[xo + i] = a; s += a * a;
+        }
+        memoryBarrierBuffer();
+        barrier();
+    } else {
+        for (; i + 768 < p.n; i += 1024) {
+            float a = p.r.v[xo + i], b = p.r.v[xo + i + 256], cc = p.r.v[xo + i + 512], e = p.r.v[xo + i + 768];
+            s += a * a; s += b * b; s += cc * cc; s += e * e;
+        }
+        for (; i < p.n; i += 256) s += p.r.v[xo + i] * p.r.v[xo + i];
+    }
+    float sc = fdiv(1.0, sqrt_(fdiv(block_sum(s), float(p.n)) + p.eps));
+    F32 w = F32(uint64_t(p.w) + 4ul * c * p.n);
+    if (uint64_t(p.q) != 0)
+        quant_x(p.r, xo, p.n, w, sc, F32(0ul), p.q, row * p.n / 4, F32(uint64_t(p.q) + gl_NumWorkGroups.x * gl_NumWorkGroups.y * p.n),
+                row * (p.n / 32), p.xn, xo);
+    else {
+        for (i = gl_LocalInvocationID.x; i + 768 < p.n; i += 1024) {
+            float v[4];
+            [[unroll]] for (uint j = 0; j < 4; j++) v[j] = p.r.v[xo + i + 256 * j] * sc * w.v[i + 256 * j];
+            [[unroll]] for (uint j = 0; j < 4; j++) p.xn.v[xo + i + 256 * j] = v[j];
+        }
+        for (; i < p.n; i += 256) p.xn.v[xo + i] = p.r.v[xo + i] * sc * w.v[i];
+    }
+    if (uint64_t(p.out_) == 0 || p.clear == 0) return;
+    memoryBarrierBuffer();
+    barrier();
+    if (gl_LocalInvocationID.x == 0) ticket = atomicAdd(p.cnt.v[t], 1u);
+    barrier();
+    if (ticket != p.hc - 1) return;
+    for (uint j = gl_LocalInvocationID.x; j < p.n; j += 256) p.out_.v[t * p.n + j] = 0.0;
+    if (gl_LocalInvocationID.x == 0) p.cnt.v[t] = 0;
+}
