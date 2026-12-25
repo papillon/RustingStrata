@@ -1,0 +1,55 @@
+#version 460
+// Two row-major float-x matrices with the same columns on one activation: y0 = W0 x, y1 = W1 x (nemo route gate and
+// latent down). Workgroups 0 .. g0-1 take W0's rows, the rest W1's, as gemv_f would with one launch a matrix.
+layout(local_size_x_id = 6) in;
+#include "common.glsl"
+#include "deq.glsl"
+
+layout(push_constant) uniform P { U8 w0; U8 w1; F32 x; F32 y0; F32 y1; uint xs; uint ys0; uint ys1; uint cols; uint rows0; uint rows1; float sc0; float sc1; uint g0; } p;
+layout(constant_id = 5) const uint NT = 1;
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    bool sec = g >= p.g0;
+    uint row = sec ? g - p.g0 : g, rows = sec ? p.rows1 : p.rows0;
+    if (row >= rows) return;
+    uint lane = LANE;
+    U8 w = U8(sec ? uint64_t(p.w1) : uint64_t(p.w0));
+    F32 y = F32(sec ? uint64_t(p.y1) : uint64_t(p.y0));
+    uint ys = sec ? p.ys1 : p.ys0;
+    float sc = sec ? p.sc1 : p.sc0;
+    float acc[NT];
+    [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
+    uint s = 0, nsb = p.cols >> 8;
+    for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) {
+        float v[8];
+        deq8(w, row * rowb(p.cols) + (s + j) * SBB, lane, v);
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            uint o = t * p.xs + (s + j) * 256 + lane * 8;
+            acc[t] += v[0] * p.x.v[o] + v[1] * p.x.v[o + 1] + v[2] * p.x.v[o + 2] + v[3] * p.x.v[o + 3]
+                    + v[4] * p.x.v[o + 4] + v[5] * p.x.v[o + 5] + v[6] * p.x.v[o + 6] + v[7] * p.x.v[o + 7];
+        }
+    }
+    for (; s < nsb; s++) {
+        float v[8];
+        deq8(w, row * rowb(p.cols) + s * SBB, lane, v);
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            uint o = t * p.xs + s * 256 + lane * 8;
+            acc[t] += v[0] * p.x.v[o] + v[1] * p.x.v[o + 1] + v[2] * p.x.v[o + 2] + v[3] * p.x.v[o + 3]
+                    + v[4] * p.x.v[o + 4] + v[5] * p.x.v[o + 5] + v[6] * p.x.v[o + 6] + v[7] * p.x.v[o + 7];
+        }
+    }
+    if ((p.cols & 255) > lane * 8) {
+        float v[8];
+        deq8(w, row * rowb(p.cols) + nsb * SBB, lane, v);
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            uint o = t * p.xs + nsb * 256 + lane * 8;
+            acc[t] += v[0] * p.x.v[o] + v[1] * p.x.v[o + 1] + v[2] * p.x.v[o + 2] + v[3] * p.x.v[o + 3]
+                    + v[4] * p.x.v[o + 4] + v[5] * p.x.v[o + 5] + v[6] * p.x.v[o + 6] + v[7] * p.x.v[o + 7];
+        }
+    }
+    [[unroll]] for (uint t = 0; t < NT; t++) {
+        float a = warp_sum(acc[t]);
+        if (lane == 0) y.v[t * ys + row] = a * sc;
+    }
+}

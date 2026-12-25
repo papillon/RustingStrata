@@ -349,3 +349,4 @@ fn stored_mxfp8_loads_on_cpu_and_vulkan() {
     drop(ms); drop(mr); drop(gs); drop(gr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
