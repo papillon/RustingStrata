@@ -12,4 +12,4 @@ In a sample of the MXFP4 weights, 3.89 of every 4 bits carry information. The be
 
 ## Result
 
-The format is already dense. Decompressing would cost more than the 8% saves.
+The format is already dense. With at most 8% to gain, we did not build it.

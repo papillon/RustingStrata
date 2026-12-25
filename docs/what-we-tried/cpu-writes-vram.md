@@ -8,7 +8,7 @@ With Resizable BAR the CPU can write to all of the VRAM, which would skip the tr
 
 ## Measured
 
-22 GB/s, whatever the thread count or copy method. The existing path already reached 17 to 20 GB/s, and the card's own copies reach 28.
+22 GB/s, whatever the thread count or copy method. The existing path already reached 17 to 20 GB/s, and the GPU's own copies reach 28 GB/s. That is the most we measured over PCIe 4.0 x16.
 
 ## Result
 
