@@ -351,13 +351,20 @@ call.
 | Flag | Default | What it does |
 |---|---|---|
 | `--think`, `--think false` | on | Enables or disables thinking in `chat` and `serve`. SparkV1.1 also supports `generate --think`. |
-| `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting `</think>` (`chat` and `serve`). |
+| `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting `</think>` (`chat` and `serve`). Thinking that repeats one short sequence of tokens is led out of it even without a limit, see below. |
 | `--reasoning-effort LEVEL` | none | `serve`: the `reasoning_effort` of a request that sends none. |
 | `--preserve-thinking false` | on | Follows the template. See [Prompt caching](#prompt-caching). |
 
 `--reasoning-effort` takes `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to
 0.99 (Inkling 2). Any other value stops the start. `none` turns thinking off. The levels act only on models whose
 template reads one. Qwen4 takes `xhigh`, `high` and `low`.
+
+**Thinking loops.** A model can get stuck in its thinking and repeat one short sequence (`q= ? q= ? q= ?`) without end.
+When up to 32 tokens stand there 8 times in a row, over at least 48 tokens, their choice is banned for the next one to
+five tokens, so the model goes on with the best of the others. If the same loop comes back, this repeats: six times like
+that, three times with a lower-ranked token first, three times with one of the best five. After that the thinking ends
+and the answer starts. The log names each step (`thinking loop: ...`). It works for the models with `<think>` tags that
+the common decoder runs, such as Qwen, and for NemoChonk; answers and tool calls are left alone.
 
 ### Chat template
 

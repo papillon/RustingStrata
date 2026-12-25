@@ -6089,18 +6089,21 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let (mut saw_close, mut tail) = (false, String::new());
     // A dynamic temperature follows the think/answer phase even without a budget.
     let base_temp = smp.temp;
+    smp.guard = rusting_strata::loops::LoopGuard::new(&eos);
     // Restore the request/base temperature even if any error path returns from the body.
     let result = (|| -> anyhow::Result<(Vec<u32>, bool)> {
-    let track_think = budget > 0 || smp.think_temp.is_some() || smp.answer_temp.is_some();
     smp.temp = smp.phase_temp(in_think, base_temp);
-    // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
-    let free = smp.limit.is_none();
+    // The reasoning repeats itself and nothing led out of it (`LoopGuard`): it ends as at the budget.
+    let mut stuck = false;
+    // With a logit_bias or grammar, and while the tokens of a thinking loop are banned, every token is picked from the
+    // logits here: no speculation, no argmax on the GPU.
+    macro_rules! free { () => { smp.limit.is_none() && !smp.guard.active() } }
     // A token's text out (once it ends on a whole character), tracking the think block for the budget; true: stop.
     macro_rules! out_text { () => {{
         let s = tok.decode(&out[start..])?;
         let mut stop = false;
         if !s.ends_with('\u{fffd}') {
-            if track_think && !saw_close {
+            if !saw_close {
                 tail.push_str(&s);
                 while tail.len() > 64 {
                     let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
@@ -6109,7 +6112,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 let was = in_think;
                 if !in_think && tail.contains("<think>") { in_think = true; }
                 if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
-                if was != in_think { smp.temp = smp.phase_temp(in_think, base_temp); }
+                if was != in_think { smp.temp = smp.phase_temp(in_think, base_temp); smp.guard.reset(); }
             }
             stop = emit(&s)?;
             start = out.len();
@@ -6136,7 +6139,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             && !tok.decode(&fed[fed.len().saturating_sub(4)..])?.ends_with(char::is_whitespace) {
             g.mark_reply(fed.len(), row)?;
         }
+        let free = free!();
         let toks = match r {
+            // The draft heads keep up with a token picked here, for the steps after the ban.
+            Runner::Gpu(g) if smp.guard.active() && smp.limit.is_none() => { logits = g.force_tokens(&[next], &mut row)?; vec![next] }
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
@@ -6175,7 +6181,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         };
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
-            Runner::Slot(c) if free && smp.is_raw_greedy() => ahead = Some(c.step(next, false)?.0),
+            Runner::Slot(c) if free!() && smp.is_raw_greedy() => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {
@@ -6183,10 +6189,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             if eos.contains(&t) { fed_eos = true; stopped = true; break 'outer; }
             out.push(t);
             term::decoded(1);
+            if in_think && !saw_close && smp.guard.watch(t, tok) { stuck = true; }
             if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
         }
         feed!();
-        if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
+        if (stuck || budget > 0 && out.len() >= budget) && in_think && !saw_close && out.len() < n {
             let close_str = think_close_str(close_nl, &tail);
             let mut close_ids = tok.encode(close_str)?;
             close_ids.truncate(n - out.len());

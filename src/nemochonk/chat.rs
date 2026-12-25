@@ -219,14 +219,21 @@ impl Steer {
     }
 
     /// Nothing forced or banned at this point: a greedy draft verifies exactly against the trunk.
-    fn quiescent(&self, part: Part) -> bool {
-        self.ban.is_none() && self.call.is_none() && self.queue.is_empty() && self.args.is_none()
+    fn quiescent(&self, part: Part, smp: &Sampler) -> bool {
+        !smp.guard.active() && self.ban.is_none() && self.call.is_none() && self.queue.is_empty() && self.args.is_none()
             && !(self.budget > 0 && part == Part::Think && self.think_n >= self.budget)
     }
 
     /// Token `t` moved the reply from part `was` to `now`.
-    fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler) {
-        if was == Part::Think && now == Part::Think { self.think_n += 1; }
+    fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler, tok: &Tokenizer) {
+        if was == Part::Think && now == Part::Think {
+            self.think_n += 1;
+            if smp.guard.watch(t, tok) && self.queue.is_empty() { self.queue.extend(self.ids[1]); }
+        } else if was == Part::Think {
+            // The model ended the reasoning itself just when the guard gave up: no second end.
+            smp.guard.reset();
+            if self.queue.front().copied() == self.ids[1] { self.queue.pop_front(); }
+        }
         if was == Part::Think && now == Part::Text && let Some(c) = self.call.take() { self.queue.extend(c); }
         // the forced call's [TOOL_CALLS] opened the reply or ended the reasoning: its name and [ARGS] follow
         if was != Part::Call && now == Part::Call && let Some(c) = self.call.take() { self.queue.extend(c.into_iter().skip(1)); }
@@ -257,6 +264,7 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
+    smp.guard = crate::loops::LoopGuard::new(&eos);
     // Greedy without penalties or grammar: the draft is checked against the argmax on the card, and no logits come back.
     let greedy = smp.temp <= 0.0 && smp.think_temp.unwrap_or(0.0) <= 0.0 && smp.answer_temp.unwrap_or(0.0) <= 0.0
         && smp.presence == 0.0 && smp.frequency == 0.0 && smp.repeat == 1.0 && smp.dry_mult == 0.0 && smp.limit.is_none();
@@ -287,10 +295,10 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
         crate::term::decoded(1);
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { return (out, false, None); }
-        steer.took(next, was, parts.part, smp);
+        steer.took(next, was, parts.part, smp, tok);
         if cached { continue; }
         // Only when the draft has room to be emitted (the step after this one).
-        let drafted = if greedy && steer.quiescent(parts.part) {
+        let drafted = if greedy && steer.quiescent(parts.part, smp) {
             let mut d = None;
             let ran = draft_step(m, next, i, n, &eos, &mut logits, &mut d);
             if let Some(d) = d { smp.note(d as usize); ahead = Some((d, true)); }
@@ -1062,9 +1070,24 @@ mod tests {
             out.push(t);
             let was = parts.part;
             parts.push(tok, t, &mut |_, _| true);
-            steer.took(t, was, parts.part, smp);
+            steer.took(t, was, parts.part, smp, tok);
         }
         out
+    }
+
+    /// A reasoning that never leaves its loop ends with one [/THINK], and the same words in the answer are no loop.
+    #[test]
+    fn a_stubborn_loop_ends_the_reasoning() {
+        let tok = tekken();
+        let id = |t: &str| tok.token_id(t).unwrap();
+        let word = tok.encode(" a").unwrap()[0];
+        let script: Vec<u32> = [id(THINK)].into_iter().chain(std::iter::repeat_n(word, 1500)).collect();
+        let out = steered(&tok, &mut Steer::new(&tok, 0), &mut Sampler::greedy(), &script);
+        let ends: Vec<usize> = (0..out.len()).filter(|&i| out[i] == id(THINK_END)).collect();
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert!((600..900).contains(&ends[0]), "{ends:?}");
+        assert!(out[1..ends[0]].iter().any(|&t| t != word));
+        assert!(out[ends[0] + 1..].iter().all(|&t| t == word));
     }
 
     #[test]
