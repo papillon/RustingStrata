@@ -503,6 +503,8 @@ The results round differently from the default path's and can flip near ties.
 | `STRATA_DS_GPU_EXPERTS` | unset (a share of the free VRAM) | VRAM budget in GB for the weights and the expert cache |
 | `STRATA_NEMO_CHUNK` | unset | Prompt chunk in tokens, before `--chunk`. Without either: `1024`, in fast mode on Vulkan and HIP as described above |
 | `STRATA_NEMO_FAST` | unset | `1` enables the experimental Nano GPU paths described above |
+| `STRATA_NEMO_DEVROUTE` | unset | `1` lets decode tokens choose their experts on the card (Vulkan). The missing ones run on the CPU meanwhile, and a token needs one submission instead of a round trip a layer. Needs an MXFP4 file, its dense matrices in VRAM and a card that multiplies 8-bit floats (RDNA4 on RADV); otherwise decode runs as without it. With `STRATA_NEMO_FAST=1` and `--arena` it also skips the zeros in the experts' second step |
+| `STRATA_NEMO_MTP` | unset | `1` loads the MTP block of the model file: each step drafts one token and checks it. Not needed with `--mtp-model FILE`, which takes the block from another file. The generic `--mtp` does not turn it on |
 | `STRATA_NEMO_CUDA_MOE` | unset | `1` enables CUDA expert fusion and grouped expert GEMMs for Nano |
 | `STRATA_NEMO_GPU_MOE_MIN` | `48` | Minimum chunk size for grouped GPU experts on Vulkan or with CUDA fusion enabled |
 | `STRATA_NEMO_NOADMIT` | unset | `1` keeps the expert cache as filled first |

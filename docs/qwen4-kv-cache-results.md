@@ -34,7 +34,7 @@ rustingstrata serve --gpu --backend vulkan --ctx 131072 --kv f16|q8 --vram-margi
 Experts are adaptive (no `--fixed-experts`). `STRATA_EXPERT_MB=6500` was set for every quality run. Without it, the
 adaptive experts fill VRAM down to `--vram-margin`. The first request (15.8K tokens) then failed with
 `out of memory: 2 MiB requested with 1024 MiB of VRAM free would cut into the 1024 MiB --vram-margin`. With
-`--vram-margin 2048` it failed the same way at 2049 MiB free. Commit `d236178` fixed it: the expert plan left no
+`--vram-margin 2048` it failed the same way at 2049 MiB free. This is fixed: the expert plan had left no
 room for one slot's saved DeltaNet state (60 MB) and sized the int8 input of `hc_read` at 4096 instead of 8192
 columns. Since then 16K and 99K-token prompts run without `STRATA_EXPERT_MB`, with 3526 experts on the GPU. The speed tables did not set
 `STRATA_EXPERT_MB`, as `bench` did not hit it.

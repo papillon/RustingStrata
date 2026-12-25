@@ -13,6 +13,8 @@ Vulkan on AMD is known from user reports only: RX 9070 XT on Linux with RADV, an
 wave64 path was tested on Radeon VII (Vega 20) with RADV Mesa 26.0.8. Expect problems. Tested cards are in
 [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md). The README benchmarks are from an NVIDIA RTX 3060.
 
+[WHAT_WE_TRIED.md](WHAT_WE_TRIED.md) lists what made large MoE models faster on an RX 9070 XT, and what did not.
+
 `--chunk 0` prefills token by token. It is slower, and agrees more closely with the CPU reference at near ties.
 
 ## What the driver offers
