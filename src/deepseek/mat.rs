@@ -30,6 +30,11 @@ pub(crate) mod dev {
     pub const STAGED: u32 = u32::MAX;
     /// Queries a piece of `Dev::idx_attn` that come from the host: its scratch grows with them.
     pub const PIECE: usize = 2048;
+    /// `Dev::idx_attn` splits the keys of at most this many queries (`Backend::attn_sel_split`).
+    const SPLIT_ROWS: usize = 4;
+    /// Keys a workgroup of the split attention. RX 9070 XT, one query over 2048 keys: 107 us unsplit, 41 in chunks of 32,
+    /// 30 of 64 (Basalt's), 13 of 128, 14 of 256.
+    const SPLIT_CHUNK: usize = 128;
     /// A slot of `swiglu_chunk`'s streamed experts: three of them, so one uploads while one computes.
     const SLOT: usize = 64 << 20;
     /// Floats in each of the two activation scratch buffers of a GPU.
@@ -3678,9 +3683,11 @@ pub(crate) mod dev {
             self.kv.get_mut(&key)?.1 = from;
             Some(from)
         }
-        /// The scratch `idx_attn` takes for a decode step of `nt` tokens over at most `keys` keys, its queries and output in it.
+        /// The bytes of the part's scratch a decode step of `nt` rows takes for its attention over `keys` keys on the
+        /// card (`idx_attn` with the rows there): `idx_room` and the partial sums of the split attention.
         pub fn attn_scratch(nt: usize, keys: usize, nh: usize, hd: usize, ih: usize, top: usize) -> usize {
-            idx_room(nt, keys, ih, top) + 2 * (4 * nt * nh * hd).next_multiple_of(16) + (4 * nt * ih * 128).next_multiple_of(16)
+            let pb = if nt <= SPLIT_ROWS { 4 * nt * nh * top.div_ceil(SPLIT_CHUNK) * (hd + 2) } else { 0 };
+            idx_room(nt, keys, ih, top) + pb.next_multiple_of(16)
         }
         /// `release` for experts whose slots go back to the arena and not to the driver, so the budget stays: what the
         /// cache can hold is what the arena has free (`expert_fits`).
@@ -3840,6 +3847,19 @@ pub(crate) mod dev {
         }
         /// The rows that are up under `key` (`rows_on`, `kv_rows_f16`, `idx_attn_card`); 0 without a buffer.
         pub fn rows_held(&self, key: usize) -> usize { self.kv.get(&key).map_or(0, |x| x.1) }
+        /// Rows `from..to` of NemoChonk's caches on the card, read back as f32: the K and V rows of `hd` under `kvkey`
+        /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey`. One trip. None unless both hold them.
+        pub fn kv_rows_back(&self, ikey: usize, kvkey: usize, from: usize, to: usize, hd: usize, id: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let ((ib, fi), (kb, fk), (vb, _)) = (self.kv.get(&ikey)?, self.kv.get(&kvkey)?, self.kv.get(&v_key(kvkey))?);
+            if to > *fi || to > *fk || from > to { return None; }
+            let be = &self.parts.first()?.be;
+            let n = to - from;
+            let f = |x: Vec<u16>| x.into_iter().map(|h| half::f16::from_bits(h).to_f32()).collect::<Vec<f32>>();
+            trip();
+            let k = f(be.get::<u16>(kb, from * hd, n * hd).ok()?);
+            let v = f(be.get::<u16>(vb, from * hd, n * hd).ok()?);
+            Some((k, v, be.get::<f32>(ib, from * id, n * id).ok()?))
+        }
         /// A Gated DeltaNet scan of `nt` tokens on the GPU (`conv_seq`, `l2_norm`, `deltanet` with raw gates): `qkv`
         /// [nt][ch] before the conv, `beta`/`alpha` [nt][nv] raw; the conv state `conv` and the state `s` are read and
         /// written back. Returns o [nt][nv * dv] (scaled, before the norm).
@@ -4020,7 +4040,11 @@ pub(crate) mod dev {
             // queries only when they come from there.
             let qo = if matches!(q, Rows::Host(_)) { 4 * piece * row } else { 0 };
             let iqb = if let Keys::Host { iq, .. } = &keys { 4 * iq.len() } else { 0 };
-            let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo])?;
+            // A decode token's attention goes in chunks of keys side by side (`Backend::attn_sel_split`, Basalt's
+            // decode split): one query as one workgroup leaves most of the card idle.
+            let split = if nt <= SPLIT_ROWS { SPLIT_CHUNK } else { 0 };
+            let pb = if split > 0 { 4 * nt * nh * top.div_ceil(split) * (hd + 2) } else { 0 };
+            let (b, o) = sections(p, &[iqb, 4 * nt * ih, 4 * nt * top, 4 * nt, 4 * block * nk, qo, qo, pb])?;
             let a = |i: usize| b.addr() + o[i] as u64;
             let iqa = match &keys {
                 Keys::Host { iq, w, .. } => {
@@ -4054,7 +4078,9 @@ pub(crate) mod dev {
                     Rows::Dev { addr, .. } => (addr + (4 * t0 * row) as u64, out_at + (4 * t0 * row) as u64),
                 };
                 let (ia, ca, scale) = (a(2) + (4 * t0 * top) as u64, a(3) + (4 * t0) as u64, 1.0 / (hd as f32).sqrt());
-                p.be.attn_sel(qa, ka, va, ia, ca, oa, m, nh, 1, hd, top, scale).ok()?;
+                if split == 0 || p.be.attn_sel_split(qa, ka, va, ia, ca, oa, a(7), m, nh, 1, hd, top, scale, split).is_err() {
+                    p.be.attn_sel(qa, ka, va, ia, ca, oa, m, nh, 1, hd, top, scale).ok()?;
+                }
                 if let Rows::Host(_) = q {
                     trip();
                     out.extend(p.be.get::<f32>(&b, o[6] / 4, m * row).ok()?);
