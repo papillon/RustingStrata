@@ -25,6 +25,22 @@ rustingstrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
   do not apply `--lora`: the run warns and goes on without it. To use an adapter with them, merge it into the model
   first with llama.cpp's `llama-export-lora`.
 
+## NemoChonk
+
+`nemochonk` adds the adapter at run time, y = W x + m B (A x), and leaves the weights as they are. The prompt, the reply and the
+check of MTP drafts take it; the MTP block drafts without it unless the adapter names that block. It runs in fast mode on
+Vulkan, with the experts in the arena:
+
+```bash
+STRATA_NEMO_FAST=1 STRATA_NEMO_DEVROUTE=1 STRATA_NEMO_MTP=1 rustingstrata serve --model NEMOCHONK.gguf \
+  --gpu --backend vulkan --arena --lora ADAPTER.gguf:1.0
+```
+
+- Every dense matrix can be a target. Without that mode, or with a target that is a routed expert or no matrix of the model,
+  the load stops with an error; no target is left out.
+- Several adapters add up. Strength 0 gives the replies of the model without an adapter.
+- The factors stay in VRAM as F32, with the rank rounded up to 64, and the expert cache gets that much less.
+
 ## Adapter format
 
 The format of llama.cpp's `convert_lora_to_gguf.py`: `NAME.lora_a` and `NAME.lora_b` for each target tensor `NAME`,

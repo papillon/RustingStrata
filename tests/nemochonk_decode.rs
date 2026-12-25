@@ -4,6 +4,7 @@
 //! The tests set process-wide environment variables: run them one at a time.
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::forward::NemoModel;
+use std::collections::HashMap;
 use std::io::Write;
 
 const N: usize = 256;
@@ -36,6 +37,12 @@ enum Exps { F32, Mxfp4, Iq2Xxs }
 
 /// The same model with MXFP4 routed experts (`nemo_experts_1_f8`'s weight type).
 fn build_mxfp4(path: &std::path::Path) { build_impl(path, 7, Exps::Mxfp4, NE, NUSED, LAT, NFE, 0, false) }
+
+/// `build_with` without a change to the weights.
+#[allow(clippy::too_many_arguments)]
+fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mx8_mode: u8, mtp: bool) {
+    build_with(path, seed0, exps, ne, nused, lat, nfe, mx8_mode, mtp, &HashMap::new())
+}
 
 /// MXFP4 experts with the real NemoChonk shapes: latent 768, expert width 1024, 12 experts, 10 picks.
 fn build_mxfp4_wide(path: &std::path::Path) { build_impl(path, 7, Exps::Mxfp4, 12, 10, 768, 1024, 0, false) }
@@ -108,7 +115,7 @@ fn mxfp4(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mx8_mode: u8, mtp: bool) {
+fn build_with(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mx8_mode: u8, mtp: bool, add: &HashMap<String, Vec<f32>>) {
     let (mut kv, mut n_kv) = (Vec::new(), 0u64);
     let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
     let n_block = 4 + mtp as usize;
@@ -241,7 +248,18 @@ fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: 
         for &d in dims { hdr.extend_from_slice(&d.to_le_bytes()); }
         let is_exps = name.contains("_exps");
         let target8 = mx8_mode != 0 && !is_exps && mx8_target(name);
-        let (ty, raw): (u32, Vec<u8>) = if exps == Exps::Iq2Xxs && is_exps {
+        let (ty, raw): (u32, Vec<u8>) = if let Some(d) = add.get(name) {
+            // The stored values plus the change, exact in F32.
+            let mut v = vals.clone();
+            if target8 {
+                let (_, q) = mx8_bytes(vals, dims, 1);
+                let cols = dims[0] as usize;
+                for (r, o) in v.chunks_exact_mut(cols).enumerate() {
+                    rusting_strata::quant::dequant_row(rusting_strata::quant::GgmlType::MXFP8, &q[r * (cols / 32 * 33)..(r + 1) * (cols / 32 * 33)], o);
+                }
+            }
+            (0, v.iter().zip(d).flat_map(|(v, d)| (v + d).to_le_bytes()).collect())
+        } else if exps == Exps::Iq2Xxs && is_exps {
             (16, iq2xxs(vals))
         } else if exps == Exps::Mxfp4 && is_exps {
             (39, mxfp4(vals))
@@ -769,6 +787,9 @@ fn mtp_draft_verify_matches_the_trunk() {
         assert_eq!(toks_s, toks_p, "chunk {chunk}: the caches hold the same tokens");
         close(&l_s, &l_p, &format!("chunk {chunk}: final logits"));
     }
+    // Run first, without `STRATA_DS_GPU`, this test opened the process without a card: the tests after it open it again.
+    drop(m);
+    rusting_strata::deepseek::mat::dev_free();
     // SAFETY: ENV_LOCK held.
     unsafe { std::env::remove_var("STRATA_NEMO_MTP"); std::env::remove_var("STRATA_NEMO_CHUNK"); }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1012,3 +1033,215 @@ fn restore_drops_the_rows_the_card_holds_past_the_checkpoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+/// A LoRA in GGUF for the matrices `names` of `g`: random factors of rank `rank`, every change about `size` of the
+/// matrix's values. Returns what each matrix becomes more, `scale * alpha / rank * B A`.
+fn write_lora(path: &std::path::Path, g: &Gguf, names: &[String], rank: usize, size: f32, seed0: u64) -> HashMap<String, Vec<f32>> {
+    const ALPHA: f32 = 3.0;
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(2 * names.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&1u64.to_le_bytes());
+    write_str(&mut hdr, "adapter.lora.alpha");
+    hdr.extend_from_slice(&6u32.to_le_bytes());
+    hdr.extend_from_slice(&ALPHA.to_le_bytes());
+    let (mut data, mut deltas, mut seed) = (Vec::<u8>::new(), HashMap::new(), seed0);
+    let mut rnd = |n: usize, s: f32| -> Vec<f32> {
+        (0..n).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s * ((seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) }).collect()
+    };
+    for name in names {
+        let t = &g.tensors[name];
+        let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+        let w = rusting_strata::weights::Tensor { ty: rusting_strata::quant::GgmlType::from_u32(t.ty).unwrap(), cols, rows, data: g.bytes(t), scale: 1.0 }.to_f32();
+        let rms = (w.iter().map(|v| v * v).sum::<f32>() / w.len() as f32).sqrt();
+        let (a, b) = (rnd(rank * cols, 1.0), rnd(rows * rank, 1.0));
+        // The entries of B A have variance rank / 9.
+        let m = size * rms * 3.0 / (rank as f32).sqrt();
+        let b: Vec<f32> = b.iter().map(|v| v * m / (ALPHA / rank as f32)).collect();
+        let d = (0..rows * cols).map(|i| ALPHA / rank as f32 * (0..rank).map(|k| b[i / cols * rank + k] * a[k * cols + i % cols]).sum::<f32>()).collect();
+        deltas.insert(name.clone(), d);
+        for (n, dims, v) in [("lora_a", [cols, rank], &a), ("lora_b", [rank, rows], &b)] {
+            data.resize(data.len().next_multiple_of(32), 0);
+            write_str(&mut hdr, &format!("{name}.{n}"));
+            hdr.extend_from_slice(&2u32.to_le_bytes());
+            for d in dims { hdr.extend_from_slice(&(d as u64).to_le_bytes()); }
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            hdr.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            for x in v { data.extend_from_slice(&x.to_le_bytes()); }
+        }
+    }
+    hdr.resize(hdr.len().next_multiple_of(32), 0);
+    hdr.extend_from_slice(&data);
+    std::fs::write(path, hdr).unwrap();
+    deltas
+}
+
+/// The logits after every kind of step the fast mode takes: a prompt of several chunks, a piece below the on-card minimum, single
+/// tokens and, with `window`, drafts checked two rows at a time (one refused, one accepted), which without it are single tokens too.
+/// `picks`: the tokens an accepted draft needs, the greedy ones of the reference.
+fn lora_session(m: &mut NemoModel, window: bool, picks: Option<u32>) -> (Vec<(&'static str, Vec<f32>)>, u32) {
+    m.reset();
+    let mut out = vec![("prompt of 2300 tokens", m.prefill(&toks(2300, 5)).unwrap()), ("piece of 30 tokens", m.prefill(&toks(30, 8)).unwrap()),
+        ("piece of 3 tokens", m.prefill(&toks(3, 7)).unwrap()), ("token", m.step(5).unwrap()), ("token", m.step(9).unwrap())];
+    if !window {
+        let l = m.step(7).unwrap();
+        let t = rusting_strata::ops::argmax(&l) as u32;
+        out.push(("window, draft refused", l));
+        m.step(11).unwrap();
+        // Back to the state after 7: afresh, a refused draft leaves no other.
+        m.reset();
+        m.prefill(&toks(2300, 5)).unwrap(); m.prefill(&toks(30, 8)).unwrap(); m.prefill(&toks(3, 7)).unwrap();
+        for t in [5, 9] { m.step(t).unwrap(); }
+        let l = m.step(7).unwrap();
+        assert_eq!(rusting_strata::ops::argmax(&l) as u32, t);
+        out.push(("window, draft accepted", m.step(t).unwrap()));
+        out.push(("token after the window", m.step(3).unwrap()));
+        return (out, t);
+    }
+    let t = picks.unwrap();
+    m.mtp_draft(7).unwrap();
+    let (ok, l) = m.mtp_verify(7, (t + 1) % VOCAB as u32).unwrap();
+    assert!(!ok);
+    out.push(("window, draft refused", l));
+    m.reset();
+    m.prefill(&toks(2300, 5)).unwrap(); m.prefill(&toks(30, 8)).unwrap(); m.prefill(&toks(3, 7)).unwrap();
+    for t in [5, 9] { m.step(t).unwrap(); }
+    m.mtp_draft(7).unwrap();
+    let (ok, l) = m.mtp_verify(7, t).unwrap();
+    assert!(ok, "the reference's greedy token {t} is refused");
+    out.push(("window, draft accepted", l));
+    out.push(("token after the window", m.step(3).unwrap()));
+    (out, t)
+}
+
+/// `--lora` at run time on the card (`nemochonk::lora`) against the same change made in the weights (W + m B A in F32) and run on the
+/// CPU: every dense matrix of the trunk has random factors, over the prompt chunks, a short piece, single tokens and the MTP window;
+/// the dense matrices F32, and MXFP8 as in the real file. Two adapters add up, strength 0 gives the bits of no adapter, and what
+/// cannot be applied is an error. The CPU runs are a child process that opens no GPU.
+#[test]
+fn lora_at_run_time_matches_changed_weights_on_the_cpu() {
+    const NAME: &str = "lora_at_run_time_matches_changed_weights_on_the_cpu";
+    use rusting_strata::nemochonk::lora::set_loras;
+    let set = |vars: &[(&str, &str)]| for (k, v) in vars { unsafe { std::env::set_var(k, v) } };
+    let open = |p: &std::path::Path| Gguf::open_with_moe_options(p, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    if let Some(dir) = std::env::var_os("NEMO_TEST_LORA_CPU") {
+        // The reference: every model of the parent on the CPU, its logits into files.
+        // SAFETY: this child runs only this test; set before a model opens.
+        set(&[("STRATA_DS_GPU", "0"), ("STRATA_NEMO_MTP", "1"), ("STRATA_NEMO_CHUNK", "512")]);
+        for f in ["f32", "f32-changed", "mxfp8", "mxfp8-changed"] {
+            let path = std::path::Path::new(&dir).join(format!("{f}.gguf"));
+            let g = Gguf::open(&path).unwrap();
+            let mut m = NemoModel::new(&g).unwrap();
+            assert!(rusting_strata::deepseek::mat::dev_info().is_none());
+            let (out, t) = lora_session(&mut m, false, None);
+            let mut b = t.to_le_bytes().to_vec();
+            for v in out.iter().flat_map(|o| &o.1) { b.extend_from_slice(&v.to_le_bytes()); }
+            std::fs::write(path.with_extension("logits"), b).unwrap();
+        }
+        return;
+    }
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("NEMO_TEST_LORA").is_none() {
+        if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+        rusting_strata::deepseek::mat::dev_free();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_LORA", "1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{err}");
+        return assert!(out.status.success() && err.contains("lora: compared"), "the comparison failed");
+    }
+    // SAFETY: this child runs only this test; set before the GPU path opens.
+    set(&[("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_EARLYMOE", "1"), ("STRATA_NEMO_DEVROUTE", "1"),
+        ("STRATA_NEMO_MTP", "1"), ("STRATA_NEMO_CHUNK", "512")]);
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_lora_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |n: &str| dir.join(n);
+    let spec = |n: &str, s: f32| (file(n).to_str().unwrap().to_string(), s);
+    for (f, mode) in [("f32", 0u8), ("mxfp8", 1)] {
+        let base = file(&format!("{f}.gguf"));
+        let make = |p: &std::path::Path, add: &HashMap<String, Vec<f32>>| build_with(p, 7, Exps::Mxfp4, NE, NUSED, LAT, NFE, mode, true, add);
+        make(&base, &HashMap::new());
+        let g = Gguf::open(&base).unwrap();
+        let names: Vec<String> = { let mut v: Vec<_> = g.tensors.values().filter(|t| t.dims.len() == 2 && t.name.ends_with(".weight") && !t.name.contains("hc_")
+            && !t.name.contains("conv1d") && !t.name.starts_with("blk.4.") && t.name != "token_embd.weight").map(|t| t.name.clone()).collect(); v.sort(); v };
+        assert_eq!(names.len(), 46, "{names:?}");
+        // Two adapters, one on every matrix and one on a few, of ranks that are no multiple of anything.
+        let mut d = write_lora(&file(&format!("{f}-all.lora")), &g, &names, 5, 0.3, 11);
+        let few: Vec<String> = names.iter().step_by(3).cloned().collect();
+        for (n, e) in write_lora(&file(&format!("{f}-few.lora")), &g, &few, 70, 0.4, 12) { for (d, e) in d.get_mut(&n).unwrap().iter_mut().zip(e) { *d += 0.5 * e; } }
+        make(&file(&format!("{f}-changed.gguf")), &d);
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
+        .env("NEMO_TEST_LORA_CPU", &dir).env("STRATA_DS_GPU", "0").env_remove("STRATA_DS_BACKEND").output().unwrap();
+    assert!(out.status.success(), "the CPU runs failed: {}", String::from_utf8_lossy(&out.stderr));
+    let want = |n: &str| -> (Vec<Vec<f32>>, u32) {
+        let b = std::fs::read(file(&format!("{n}.logits"))).unwrap();
+        let v: Vec<f32> = b[4..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        (v.chunks_exact(VOCAB).map(|c| c.to_vec()).collect(), u32::from_le_bytes(b[..4].try_into().unwrap()))
+    };
+    let far = |a: &[f32], b: &[f32]| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / range
+    };
+    let run = |f: &str, loras: Vec<(String, f32)>, pick: u32| {
+        set_loras(loras);
+        let g = open(&file(&format!("{f}.gguf")));
+        let mut m = NemoModel::new(&g).unwrap();
+        let out = lora_session(&mut m, true, Some(pick)).0;
+        assert!(m.mtp_card_active(), "the decode ran on the host");
+        drop(m);
+        rusting_strata::deepseek::mat::dev_free();
+        out
+    };
+    let mut bad: Vec<String> = vec![];
+    // F32 weights: the LoRA and the changed weights round alike. MXFP8: the prompt takes x in 8 bits, the changed weights in F32.
+    for (f, most, most_card) in [("f32", 0.01, 0.002), ("mxfp8", 0.04, 0.04)] {
+        let ((cpu, pick), (cpu_new, pick_new)) = (want(f), want(&format!("{f}-changed")));
+        let plain = run(f, vec![], pick);
+        let zero = run(f, vec![spec(&format!("{f}-all.lora"), 0.0)], pick);
+        for ((what, a), (_, b)) in plain.iter().zip(&zero) { assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{f}, {what}: strength 0 changes the logits"); }
+        // The changed weights on the card: what is left between it and the CPU is not the LoRA's.
+        let card = run(&format!("{f}-changed"), vec![], pick_new);
+        let got = run(f, vec![spec(&format!("{f}-all.lora"), 1.0), spec(&format!("{f}-few.lora"), 0.5)], pick_new);
+        for (i, (what, l)) in got.iter().enumerate() {
+            let (err, noise, moved) = (far(l, &cpu_new[i]), far(&card[i].1, &cpu_new[i]), far(&cpu_new[i], &cpu[i]));
+            eprintln!("lora {f}, {what}: {err:.5} of the logits' range from the changed weights on the CPU, {:.5} from them on the card (card and CPU: {noise:.5}, without a LoRA {:.5}), which moved them by {moved:.3}",
+                far(l, &card[i].1), far(&plain[i].1, &cpu[i]));
+            if !(l.iter().all(|x| x.is_finite()) && err <= most && far(l, &card[i].1) <= most_card && moved > 10.0 * err) { bad.push(format!("{f}, {what}")); }
+        }
+    }
+    assert!(bad.is_empty(), "too far from the changed weights: {bad:?}");
+    let fell = (rusting_strata::nemochonk::forward::cpu_fallbacks(), rusting_strata::nemochonk::forward::dev_chunk_fallbacks());
+    assert!(fell.0.is_empty() && fell.1.is_empty(), "stages off the card: {fell:?}");
+    // What cannot be applied is refused, with its name.
+    let g = open(&file("f32.gguf"));
+    let refused = |loras: Vec<(String, f32)>| { set_loras(loras); let e = format!("{:#}", NemoModel::new(&g).err().expect("an adapter that cannot be applied loads")); eprintln!("lora: refused: {e}"); e };
+    write_lora(&file("changed.lora"), &g, &["blk.1.ffn_up_shexp.weight".into()], 2, 0.1, 3);
+    let bytes = std::fs::read(file("changed.lora")).unwrap();
+    let renamed = |to: &str| {
+        let from = b"blk.1.ffn_up_shexp.weight";
+        assert_eq!(from.len(), to.len());
+        let mut b = bytes.clone();
+        for i in 0..b.len() - from.len() { if &b[i..i + from.len()] == from { b[i..i + from.len()].copy_from_slice(to.as_bytes()); } }
+        std::fs::write(file("bad.lora"), b).unwrap();
+    };
+    renamed("blk.1.ffn_up_wrong.weight");
+    assert!(refused(vec![spec("bad.lora", 1.0)]).contains("blk.1.ffn_up_wrong.weight"));
+    renamed("blk.01.ffn_up_exps.weight");
+    assert!(refused(vec![spec("bad.lora", 1.0)]).contains("routed experts"));
+    renamed("blk.0.attn_output1.weight");
+    assert!(refused(vec![spec("bad.lora", 1.0)]).contains("blk.0.attn_output1.weight"));
+    // Something beside A and B: a magnitude, as DoRA has it.
+    let mut b = bytes.clone();
+    let at = b.windows(6).position(|w| w == b"lora_b").unwrap();
+    b[at..at + 6].copy_from_slice(b"lora_m");
+    std::fs::write(file("bad.lora"), b).unwrap();
+    refused(vec![spec("bad.lora", 1.0)]);
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("STRATA_NEMO_DEVROUTE") };
+    assert!(refused(vec![spec("changed.lora", 1.0)]).contains("STRATA_NEMO_DEVROUTE=1"));
+    set_loras(vec![]);
+    drop(g);
+    eprintln!("lora: compared");
+    let _ = std::fs::remove_dir_all(&dir);
+}
