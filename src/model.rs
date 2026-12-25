@@ -1239,7 +1239,7 @@ impl<'a> Model<'a> {
 
     /// qwen4exp draft step (llama.cpp `graph_mtp`): `hid` is the hc_n x n_embd stack. Every stream is projected
     /// on its own from [enorm(embed), hnorm(stream)], then the nextn block runs as a hyper-connection layer with
-    /// plain attention (no PLE, no QSA). Returns the logits and the new stack, which is `hid` of the next draft.
+    /// QSA attention when its block has an indexer (no PLE). Returns the logits and the new stack, which is `hid` of the next draft.
     fn mtp_step_hc(&self, ms: &mut Mtp, hid: &[f32], token: u32) -> (Vec<f32>, Vec<f32>) {
         let (c, il) = (&self.cfg, self.cfg.n_layer);
         let n = c.n_embd;
@@ -1485,7 +1485,7 @@ impl<'a> Model<'a> {
     /// there are no more complete blocks than that. Mirrors llama.cpp qwen4exp.cpp `build_qsa_sel`.
     fn qsa(&self, il: usize, h: &[f32], ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4]) -> Option<Vec<usize>> {
         let c = &self.cfg;
-        if c.idx_top_k == 0 || il >= c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return None; }
+        if c.idx_top_k == 0 || il > c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return None; }
         self.qsa_append(il, ik, &self.mv(&self.t(il, "indexer.k_proj.weight"), h), pos);
         if (pos + 1) / QSA_POOL <= c.idx_top_k / QSA_POOL { return None; }
         Some(self.qsa_select(il, &self.mv(&self.t(il, "indexer.q_proj.weight"), h), ik, pos, rope_pos))
@@ -1495,7 +1495,7 @@ impl<'a> Model<'a> {
     /// token's key appended before its own selection. `q` holds the quantized `hs`.
     fn qsa_batch(&self, il: usize, hs: &[Vec<f32>], ik: &mut Vec<f32>, pos: usize, rope: &[[i32; 4]], q: &OnceCell<Vec<Vec<Q8K>>>) -> Vec<Option<Vec<usize>>> {
         let c = &self.cfg;
-        if c.idx_top_k == 0 || il >= c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return vec![None; hs.len()]; }
+        if c.idx_top_k == 0 || il > c.n_layer || self.w.layer(il, "indexer.k_proj.weight").is_err() { return vec![None; hs.len()]; }
         let kp = self.mm(&self.t(il, "indexer.k_proj.weight"), hs, q);
         let top = c.idx_top_k / QSA_POOL;
         let qp = if (pos + hs.len()) / QSA_POOL > top { self.mm(&self.t(il, "indexer.q_proj.weight"), hs, q) } else { Vec::new() };

@@ -1313,6 +1313,11 @@ impl<'a> GpuModel<'a> {
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
+        // The draft head's layer (il = n_layer) takes QSA as the main layers do when its block has an indexer
+        // (qwen4exp `blk.40.indexer.*`, llama.cpp `graph_mtp` -> `build_layer_attn`): pooled keys of its own positions
+        // and one more `QSA_RING` row set. `STRATA_MTP_QSA=0` keeps it dense (the same-binary A/B instrument).
+        let head_qsa = qsa_on && mtp && c.eagle3.is_none() && m.w.layer(c.n_layer, "indexer.k_proj.weight").is_ok()
+            && std::env::var("STRATA_MTP_QSA").map_or(true, |v| v.trim() != "0");
         let nsnap = if k > 0 {
             k.min(SNAP_MAX)
         } else if snap {
@@ -1340,8 +1345,10 @@ impl<'a> GpuModel<'a> {
                     } else { None },
                 }
             } else {
-                let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
+                let qsa_layer = qsa_on && (il < c.n_layer || head_qsa) && m.w.layer(il, "indexer.k_proj.weight").is_ok();
                 // The MTP head's layer keeps its cache in VRAM (see `mtp_forward`): its verify rows decode on the GPU.
+                // A head that pre-selects with QSA reads only its selected cells, so its cache follows `kv_alloc` like
+                // the main layers' (STRATA_KV_HOST: host memory, about 250 more expert slots at 245K on an RX 9070 XT).
                 let head = il >= c.n_layer;
                 // The CPU attention runs only for a dense layer on the host: not a sparse one, no sinks and no window
                 // (the decode path tests the same conditions), and not with the KV window dropping positions.
@@ -1354,8 +1361,8 @@ impl<'a> GpuModel<'a> {
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    kc: (0..ns).map(|_| if head && !qsa_layer { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| if head && !qsa_layer { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
                     qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -1849,7 +1856,7 @@ impl<'a> GpuModel<'a> {
             let rows = pf_rows.next_multiple_of(64);
             // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
             let sel_rows = TMAX.max(pf_rows);
-            let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
+            let per = |_| gpu.zeros::<f32>((c.n_layer + head_qsa as usize) * QSA_RING);
             Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
@@ -5571,7 +5578,14 @@ impl<'a> GpuModel<'a> {
                         }
                         g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
-                    if kv_only { return Ok(0) }
+                    if kv_only {
+                        // The pooled keys need every position in order: the rows that stop here pool theirs too.
+                        if let (Some(a), Some(b)) = (qsa, &self.qsa) {
+                            mv(&a.kp, "h", ne, "ik", QSA_D)?;
+                            g.qsa_pool(p("ik"), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps, kd)?;
+                        }
+                        return Ok(0)
+                    }
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
