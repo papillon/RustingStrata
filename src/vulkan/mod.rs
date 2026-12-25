@@ -445,8 +445,9 @@ struct State {
     copied: (usize, usize),
     /// Live buffers by start address: (buffer, bytes).
     bufs: BTreeMap<u64, (vk::Buffer, usize)>,
-    /// The buffers of `alloc_host_mapped` by host address: `htod` copies from them in place.
-    hosts: BTreeMap<usize, (vk::Buffer, usize)>,
+    /// The buffers of `alloc_host_mapped` by host address, with their size and device address: `htod` copies from them
+    /// in place.
+    hosts: BTreeMap<usize, (vk::Buffer, usize, u64)>,
     /// Host-mapped words: the error that `moe_combine` sets when it gives up waiting for the CPU worker, then the
     /// polls the combines spent waiting since the last wait here (see mb_wait.glsl). Buffer, memory, host pointer,
     /// device address.
@@ -467,7 +468,7 @@ struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
-        let _ = self.vk.flush(&mut st); // queued work may still use the buffer
+        let _ = self.vk.idle(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
         if self.host != 0 { st.hosts.remove(&self.host); crate::weights::driver_memory(self.host, 0); }
         // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
@@ -583,7 +584,7 @@ impl crate::backend::Portions for Range {
         let (mut out, mut bytes, mut err) = (vec![], 0, Ok(()));
         {
             let mut st = self.vk.st();
-            self.vk.flush(&mut st)?;
+            self.vk.idle(&mut st)?;
             while let Some(&(at, size, m)) = mems.last().filter(|m| m.0 >= keep) {
                 if let Err(e) = self.bind(&mut st, at, size, vk::DeviceMemory::null()) { err = Err(e); break; }
                 mems.pop();
@@ -605,7 +606,7 @@ impl crate::backend::Portions for Range {
 impl Drop for Range {
     fn drop(&mut self) {
         let mut st = self.vk.st();
-        let _ = self.vk.flush(&mut st);
+        let _ = self.vk.idle(&mut st);
         st.bufs.remove(&self.addr);
         let mems = std::mem::take(self.mems.get_mut().unwrap_or_else(|e| e.into_inner()));
         let bytes = if self.host { 0 } else { Self::end(&mems) };
@@ -1107,6 +1108,15 @@ impl Inner {
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() }
     }
 
+    /// Submit and wait for everything queued, a `copy_async` too (decode expert swaps run on it beside the forwards).
+    fn idle(&self, st: &mut State) -> anyhow::Result<()> {
+        let done = self.flush(st);
+        if self.kq.is_some() && st.kval > 0 {
+            unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.ksem]).values(&[st.kval]), u64::MAX) }?;
+        }
+        done
+    }
+
     /// The free bytes of a discrete card now: the kernel's counters where the card matches one in sysfs (`drm_free`),
     /// else the budget of its device-local heaps less their usage.
     fn free_now(&self) -> usize {
@@ -1584,7 +1594,7 @@ impl Vk {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
             if home {
                 owner.host = ptr as usize;
-                st.hosts.insert(ptr as usize, (buf, bytes));
+                st.hosts.insert(ptr as usize, (buf, bytes, addr));
                 crate::weights::driver_memory(ptr as usize, bytes);
             } else { unsafe { ptr.write_bytes(0, bytes) }; }
         } else {
@@ -1609,7 +1619,7 @@ impl State {
     /// The `alloc_host_mapped` buffer that holds all of `src`, and the offset of `src` in it.
     fn home_of(&self, src: &[u8]) -> Option<(vk::Buffer, u64)> {
         let p = src.as_ptr() as usize;
-        let (&a, &(b, len)) = self.hosts.range(..=p).next_back()?;
+        let (&a, &(b, len, _)) = self.hosts.range(..=p).next_back()?;
         (p - a + src.len() <= len).then_some((b, (p - a) as u64))
     }
 }
@@ -2311,6 +2321,21 @@ impl Backend for Vk {
         let kv = st.kval;
         st.kcbs.push_back((cb, kv));
         Ok(kv)
+    }
+    fn copy_async_done(&self, token: u64, block: bool) -> anyhow::Result<bool> {
+        if token == 0 || self.0.kq.is_none() { return Ok(true); }
+        let i = &self.0;
+        if block {
+            unsafe { i.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[i.ksem]).values(&[token]), u64::MAX) }?;
+            return Ok(true);
+        }
+        Ok(unsafe { i.dev.get_semaphore_counter_value(i.ksem) }? >= token)
+    }
+    fn mapped_buf(&self, data: &[u8]) -> Option<Buf> {
+        let st = self.0.st();
+        let p = data.as_ptr() as usize;
+        let (&a, &(_, len, addr)) = st.hosts.range(..=p).next_back()?;
+        (p - a + data.len() <= len).then(|| Buf::new(addr + (p - a) as u64, data.len(), ()))
     }
     fn copy_async_wait(&self, token: u64) -> anyhow::Result<()> {
         if token == 0 || self.0.kq.is_none() { return Ok(()); }
