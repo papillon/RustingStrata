@@ -31,6 +31,11 @@ pub(crate) mod dev {
     pub const STAGED: u32 = u32::MAX;
     /// Queries a piece of `Dev::idx_attn` that come from the host: its scratch grows with them.
     pub const PIECE: usize = 2048;
+    /// `Dev::idx_attn` splits the keys of at most this many queries (`Backend::attn_sel_split`).
+    const SPLIT_ROWS: usize = 4;
+    /// Keys a workgroup of the split attention. RX 9070 XT, one query over 2048 keys: 107 us unsplit, 41 in chunks of 32,
+    /// 30 of 64 (Basalt's), 13 of 128, 14 of 256.
+    const SPLIT_CHUNK: usize = 128;
     /// A slot of `swiglu_chunk`'s streamed experts: three of them, so one uploads while one computes.
     const SLOT: usize = 64 << 20;
     /// Floats in each of the two activation scratch buffers of a GPU.
@@ -4289,6 +4294,19 @@ pub(crate) mod dev {
             }
             trip();
             p.be.get(&p.y, 0, yo).ok()
+        }
+        /// Rows `from..to` of NemoChonk's caches on the card, read back as f32: the K and V rows of `hd` under `kvkey`
+        /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey`. One trip. None unless both hold them.
+        pub fn kv_rows_back(&self, ikey: usize, kvkey: usize, from: usize, to: usize, hd: usize, id: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let ((ib, fi), (kb, fk), (vb, _)) = (self.kv.get(&ikey)?, self.kv.get(&kvkey)?, self.kv.get(&v_key(kvkey))?);
+            if to > *fi || to > *fk || from > to { return None; }
+            let be = &self.parts.first()?.be;
+            let n = to - from;
+            let f = |x: Vec<u16>| x.into_iter().map(|h| half::f16::from_bits(h).to_f32()).collect::<Vec<f32>>();
+            trip();
+            let k = f(be.get::<u16>(kb, from * hd, n * hd).ok()?);
+            let v = f(be.get::<u16>(vb, from * hd, n * hd).ok()?);
+            Some((k, v, be.get::<f32>(ib, from * id, n * id).ok()?))
         }
 
         /// `rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows).
