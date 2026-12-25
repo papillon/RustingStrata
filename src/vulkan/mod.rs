@@ -3298,12 +3298,18 @@ fn device_local_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
     v
 }
 
+/// The VRAM bytes the kernel driver counts as used on the card (sysfs, the fullest card), 0 where it has no such file.
+#[cfg(test)]
+pub(crate) fn card_vram_used() -> u64 {
+    std::fs::read_dir("/sys/class/drm").ok().into_iter().flatten().flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("device/mem_info_vram_used")).ok()?.trim().parse::<u64>().ok()).max().unwrap_or(0)
+}
 /// The bytes of this process's VRAM buffers that the amdgpu kernel driver keeps in system memory, from
 /// `/proc/self/fdinfo`, once per DRM client: what it asked to have in VRAM (`amd-requested-vram`) less what is there
 /// (`drm-resident-vram`). A buffer created while VRAM is short goes straight to system memory and counts here, while
 /// `amd-evicted-vram` counts only buffers moved out later. None where no open file has the lines (another driver,
 /// another OS, an older kernel).
-fn evicted_vram() -> Option<u64> {
+pub(crate) fn evicted_vram() -> Option<u64> {
     evicted_vram_in(std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()))
 }
 
