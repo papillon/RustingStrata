@@ -356,6 +356,9 @@ pub struct Sampler {
     pub think_temp: Option<f32>,
     #[doc(hidden)]
     pub answer_temp: Option<f32>,
+    /// Bans the tokens of a thinking loop for a moment (the decoder gives it the reasoning's tokens).
+    #[doc(hidden)]
+    pub guard: crate::loops::LoopGuard,
 }
 
 /// DRY looks back this many reply tokens, and matches at most this long.
@@ -385,7 +388,7 @@ impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, limit: None, think_temp: None, answer_temp: None }
+            hist: Vec::new(), in_tool: false, limit: None, think_temp: None, answer_temp: None, guard: Default::default() }
     }
 
     /// True when any sampling penalty is active, so raw unpenalized GPU argmax is NOT equivalent to `pick`.
@@ -429,6 +432,7 @@ impl Sampler {
 
     /// In-place `pick` (zero logit-vector clone; identical math to `pick`).
     pub fn pick_mut(&mut self, logits: &mut [f32]) -> anyhow::Result<usize> {
+        self.guard.apply(logits);
         let i = if self.temp <= 0.0 {
             self.apply_penalties_mut(logits);
             let i = argmax(logits);
@@ -462,6 +466,7 @@ impl Sampler {
             && self.repeat == 1.0
             && self.presence == 0.0
             && self.frequency == 0.0
+            && !self.guard.active()
     }
 
     /// Exact `cands` computed from GPU-extracted top-`k_gpu` `(token_id, logit)` pairs.
@@ -501,7 +506,8 @@ impl Sampler {
 
     /// How far below the best logit `pick_best` needs them all to settle a token under these settings; None when it takes the whole row.
     pub fn best_range(&self) -> Option<f32> {
-        if self.limit.is_some() || self.has_penalties() { return None; }
+        // The tokens a thinking loop has banned (`guard`) may all be among the best.
+        if self.limit.is_some() || self.has_penalties() || self.guard.active() { return None; }
         if self.temp <= 0.0 { return Some(0.0); }
         // Min-p keeps a logit of at least the best plus ln(min_p), whatever the temperature (`filter_candidates`); a bit more for the rounding.
         (self.top_k == 0 && self.top_p >= 1.0 && self.min_p >= 1e-4).then(|| 1.0 - self.min_p.ln())
@@ -622,6 +628,7 @@ impl Sampler {
     }
 
     pub fn pick(&mut self, logits: &[f32]) -> anyhow::Result<usize> {
+        if self.guard.active() { return self.pick_mut(&mut logits.to_vec()); }
         let i = if self.temp <= 0.0 {
             let pen = self.adjusted(logits);
             let logits = pen.as_deref().unwrap_or(logits);

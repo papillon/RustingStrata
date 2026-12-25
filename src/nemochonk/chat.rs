@@ -337,8 +337,15 @@ impl Steer {
     }
 
     /// Token `t` moved the reply from part `was` to `now`.
-    fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler) {
-        if was == Part::Think && now == Part::Think { self.think_n += 1; }
+    fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler, tok: &Tokenizer) {
+        if was == Part::Think && now == Part::Think {
+            self.think_n += 1;
+            if smp.guard.watch(t, tok) && self.queue.is_empty() { self.queue.extend(self.ids[1]); }
+        } else if was == Part::Think {
+            // The model ended the reasoning itself just when the guard gave up: no second end.
+            smp.guard.reset();
+            if self.queue.front().copied() == self.ids[1] { self.queue.pop_front(); }
+        }
         if was == Part::Think && now == Part::Text && let Some(c) = self.call.take() { self.queue.extend(c); }
         // the forced call's [TOOL_CALLS] opened the reply or ended the reasoning: its name and [ARGS] follow
         if was != Part::Call && now == Part::Call && let Some(c) = self.call.take() { self.queue.extend(c.into_iter().skip(1)); }
@@ -380,6 +387,7 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
     let mut logits = Logits::Row(logits);
+    smp.guard = crate::loops::LoopGuard::new(&eos);
     for i in 0..n {
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
         let settled = match &mut logits {
@@ -405,7 +413,7 @@ fn decode_steps(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &m
         let mut emit = |parts: &mut Parts, steer: &mut Steer, smp: &mut Sampler| {
             let was = parts.part;
             let goes_on = parts.push(tok, next, &mut piece);
-            if goes_on { steer.took(next, was, parts.part, smp); }
+            if goes_on { steer.took(next, was, parts.part, smp, tok); }
             goes_on
         };
         let (mut due, mut goes_on) = (true, true);
@@ -1243,9 +1251,24 @@ mod tests {
             out.push(t);
             let was = parts.part;
             parts.push(tok, t, &mut |_, _| true);
-            steer.took(t, was, parts.part, smp);
+            steer.took(t, was, parts.part, smp, tok);
         }
         out
+    }
+
+    /// A reasoning that never leaves its loop ends with one [/THINK], and the same words in the answer are no loop.
+    #[test]
+    fn a_stubborn_loop_ends_the_reasoning() {
+        let tok = tekken();
+        let id = |t: &str| tok.token_id(t).unwrap();
+        let word = tok.encode(" a").unwrap()[0];
+        let script: Vec<u32> = [id(THINK)].into_iter().chain(std::iter::repeat_n(word, 1500)).collect();
+        let out = steered(&tok, &mut Steer::new(&tok, 0), &mut Sampler::greedy(), &script);
+        let ends: Vec<usize> = (0..out.len()).filter(|&i| out[i] == id(THINK_END)).collect();
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert!((600..900).contains(&ends[0]), "{ends:?}");
+        assert!(out[1..ends[0]].iter().any(|&t| t != word));
+        assert!(out[ends[0] + 1..].iter().all(|&t| t == word));
     }
 
     #[test]

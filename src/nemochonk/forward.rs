@@ -1799,8 +1799,11 @@ impl<'a> NemoModel<'a> {
         self.ndev.as_ref().unwrap().head_read(&d, &self.out_w, t, 1).expect("nemochonk: logits")
     }
 
-    /// The whole row of which `step_best` returned the best, or `verify_all` after the last draft that held.
-    pub fn last_row(&mut self) -> Vec<f32> { self.whole_row(self.at_row) }
+    /// The whole row of which `step_best` returned the best, or `verify_all` after the last draft that held. Waiting for it gives up a step begun ahead.
+    pub fn last_row(&mut self) -> Vec<f32> {
+        self.ahead_end();
+        self.whole_row(self.at_row)
+    }
 
     /// The logits of the tokens `from..nt` behind a `head_queue`. Those of one token stay on the card where `step_best` asked for the best, which go
     /// to `bests`.

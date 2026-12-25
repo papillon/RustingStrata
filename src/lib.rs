@@ -17,6 +17,7 @@ pub mod gguf;
 pub mod quant;
 pub mod weights;
 pub mod ops;
+pub mod loops;
 pub mod sampling;
 pub mod grammar;
 pub mod tokenizer;
