@@ -145,6 +145,14 @@ impl NemoDev {
     /// The three streams (check runs).
     pub fn streams(&self, d: &Dev) -> Option<Vec<f32>> { be(d).get::<f32>(&self.xs, 0, 3 * self.n).ok() }
 
+    /// The hidden rows (the streams weighted by `head_read` and `out_norm`-normed) of the chunk's `nt` tokens, from
+    /// the streams on the card (`MTP`).
+    pub fn chunk_hidden(&self, d: &Dev, c: &ChunkDev, nt: usize, eps: f32) -> Option<Vec<Vec<f32>>> {
+        be(d).nemo_read_rows(c.xs.addr(), Self::a(&self.head_read), Self::a(&self.out_norm), c.cur.addr(), self.n, eps, nt).ok()?;
+        let v = be(d).get::<f32>(&c.cur, 0, self.n * nt).ok()?;
+        Some(v.chunks_exact(self.n).map(|r| r.to_vec()).collect())
+    }
+
     /// The head: the streams weighted and normed, then the output projection; the logits come back.
     pub fn head(&self, d: &Dev, out_w: &Mat, eps: f32) -> Option<Vec<f32>> { self.head_at(d, out_w, Self::a(&self.xs), eps) }
 
