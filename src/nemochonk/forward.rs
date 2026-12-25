@@ -477,7 +477,7 @@ fn note_no_transfer_queue() {
 /// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). The returned
 /// buffers own the memory the `Mat`s of `layers` point into. When all of them moved, the down experts are stored by column
 /// (`down_by_column`).
-fn expert_homes<'a, 'b: 'a>(g: &Gguf, layers: impl Iterator<Item = &'a mut Layer<'b>>, cap: usize, ne: usize) -> Vec<crate::backend::Buf> {
+fn expert_homes<'a, 'b: 'a>(layers: impl Iterator<Item = (&'a Gguf, usize, &'a mut Layer<'b>)>, cap: usize, ne: usize) -> Vec<crate::backend::Buf> {
     let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
     let d = d.lock().unwrap();
     let Some(p) = d.parts.first() else { return vec![] };
@@ -485,7 +485,7 @@ fn expert_homes<'a, 'b: 'a>(g: &Gguf, layers: impl Iterator<Item = &'a mut Layer
     let offered = matches!(p.be.alloc_host_mapped(1 << 20), Ok(Some(_)));
     let (mut homes, mut bytes, mut all, mut full) = (vec![], 0usize, 0usize, false);
     let mut downs: Vec<(&mut Mat, *mut u8)> = vec![];
-    for (il, l) in layers.enumerate() {
+    for (g, il, l) in layers {
         let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut l.ffn else { continue };
         for (name, m) in [("ffn_up_exps", up_exps), ("ffn_down_exps", down_exps)] {
             let n = m.data.len();
@@ -584,6 +584,10 @@ pub fn devroute_picks() -> (u64, u64) {
 }
 static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MTP_FILE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+/// The file the next model takes its MTP draft block from (`--mtp-model`); None: its own, with `STRATA_NEMO_MTP`.
+pub fn set_mtp_file(p: Option<&std::path::Path>) { *MTP_FILE.lock().unwrap() = p.map(|p| p.to_path_buf()); }
+
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
 pub fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
 
@@ -852,9 +856,19 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(Layer { attn_norm: v(il, "attn_norm.weight")?, hc_attn: hc(g, il, "attn")?, mixer, ffn });
         }
+        let mut head_il = cfg.n_layer;
         // Development switch: the draft block loads only on request until the draft/verify path is in (`--mtp`).
-        let mut mtp = if cfg.n_mtp == 1 && std::env::var_os("STRATA_NEMO_MTP").is_some() {
-            let il = cfg.n_layer;
+        // The block of `--mtp-model` (`set_mtp_file`) comes before the file's own.
+        let head: Option<&'a Gguf> = match &*MTP_FILE.lock().unwrap() {
+            // The model borrows its file for as long as it lives, which nothing bounds here: the head's map stays for the process.
+            Some(p) => Some(Box::leak(Box::new(Gguf::open(p)?))),
+            None => (cfg.n_mtp == 1 && std::env::var_os("STRATA_NEMO_MTP").is_some()).then_some(g),
+        };
+        let mut mtp = if let Some(h) = head {
+            let il = h.tensors.keys().find_map(|k| k.strip_prefix("blk.")?.strip_suffix(".nextn.eh_proj.weight")?.parse::<usize>().ok()).context("nemochonk: the MTP file has no draft block")?;
+            head_il = il;
+            let m = |il: usize, n: &str| load(h, &format!("blk.{il}.{n}.weight"), &packs);
+            let v = |il: usize, n: &str| vec_f32(h, &format!("blk.{il}.{n}"));
             let mixer = Mixer::Attn {
                 q: m(il, "attn_q")?, k: m(il, "attn_k")?, v: m(il, "attn_v")?, o: m(il, "attn_output")?,
                 idx_k: m(il, "indexer.attn_k")?, idx_q: m(il, "indexer.attn_q_b")?, idx_w: m(il, "indexer.proj")?,
@@ -893,7 +907,7 @@ impl<'a> NemoModel<'a> {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
         let out_w = load(g, "output.weight", &packs)?;
-        let homes = if arena > 0 { expert_homes(g, layers.iter_mut().chain(mtp.as_mut().map(|m| &mut m.layer)), arena, cfg.n_expert) } else { vec![] };
+        let homes = if arena > 0 { expert_homes(layers.iter_mut().enumerate().map(|(il, l)| (g, il, l)).chain(mtp.as_mut().map(|m| (head.unwrap_or(g), head_il, &mut m.layer))), arena, cfg.n_expert) } else { vec![] };
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
         let moe: Vec<_> = layers.iter().filter_map(|l| match &l.ffn { Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => Some((up_exps, down_exps)), _ => None }).collect();
