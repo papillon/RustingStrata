@@ -218,6 +218,12 @@ impl Steer {
         self.queue.pop_front()
     }
 
+    /// Nothing forced or banned at this point: a greedy draft verifies exactly against the trunk.
+    fn quiescent(&self, part: Part) -> bool {
+        self.ban.is_none() && self.call.is_none() && self.queue.is_empty() && self.args.is_none()
+            && !(self.budget > 0 && part == Part::Think && self.think_n >= self.budget)
+    }
+
     /// Token `t` moved the reply from part `was` to `now`.
     fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler) {
         if was == Part::Think && now == Part::Think { self.think_n += 1; }
@@ -241,19 +247,35 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
-/// model ended the reply itself (EOS). Where the card has no room for the next token the reply ends as at the context's
-/// end; the error says what is missing.
+/// model ended the reply itself (EOS). Plain greedy with no grammar: each step drafts the token after its own with the
+/// MTP block and checks both in one trunk pass, so an accepted draft is a token for free. Where the card has no room for
+/// the next token the reply ends as at the context's end; the error says what is missing.
 fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
+    // Greedy without penalties or grammar: the draft block's token can be checked against the trunk's argmax; sampled
+    // replies keep the plain path until sampling verification.
+    let greedy = smp.temp <= 0.0 && smp.think_temp.unwrap_or(0.0) <= 0.0 && smp.answer_temp.unwrap_or(0.0) <= 0.0
+        && smp.presence == 0.0 && smp.frequency == 0.0 && smp.repeat == 1.0 && smp.dry_mult == 0.0 && smp.limit.is_none();
+    // An accepted draft: already in the caches, and `logits` are those after it.
+    let mut ahead: Option<u32> = None;
     for i in 0..n {
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
-        let next = match steer.next(i, parts.part, &mut logits) {
-            Some(t) => { smp.note(t as usize); t }
-            None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+        let (next, cached) = match ahead.take() {
+            Some(d) => { if greedy { smp.note(d as usize); } (d, true) }
+            None => match steer.next(i, parts.part, &mut logits) {
+                Some(t) => { smp.note(t as usize); (t, false) }
+                // A draft the card rejected leaves no logits row, only the kept row's argmax (`mtp_verify_top`).
+                None if logits.is_empty() => {
+                    let t = m.take_argmax().expect("nemochonk: no token after the last verify");
+                    smp.note(t as usize);
+                    (t, false)
+                }
+                None => { m.clear_argmax(); (smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32, false) }
+            },
         };
         if eos.contains(&next) { return (out, true, None); }
         out.push(next);
@@ -261,7 +283,11 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { return (out, false, None); }
         steer.took(next, was, parts.part, smp);
-        if i + 1 < n { match m.step(next) { Ok(l) => logits = l, Err(e) => return (out, false, Some(e)) } }
+        if cached { continue; }
+        // Only when the draft has room to be emitted (the step after this one).
+        let drafted = if greedy && steer.quiescent(parts.part) { draft_step(m, next, i, n, &eos, &mut logits, &mut ahead) } else { Ok(false) };
+        let ran = drafted.and_then(|d| { if !d && i + 1 < n { logits = m.step(next)?; } Ok(()) });
+        if let Err(e) = ran { return (out, false, Some(e)); }
     }
     (out, false, None)
 }
@@ -269,6 +295,54 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
 fn show(s: &str) -> bool {
     print!("{s}");
     std::io::stdout().flush().is_ok()
+}
+
+/// Greedy tokens after `logits`, up to `n` or an end token; `emit` gets each and returns false to stop. Returns
+/// whether the model ended the reply itself. With the draft block on (`mtp_ready`), each step drafts the token after its
+/// own and checks both in one trunk pass, so an accepted draft is a token for free.
+pub fn greedy_run(m: &mut NemoModel, mut logits: Vec<f32>, eos: &[u32], n: usize, mut emit: impl FnMut(u32) -> bool) -> Result<bool> {
+    // Opt-in bench measurement (`STRATA_BENCH_MTP_WARM=N`): time the tokens after the first N, once the drafts and the
+    // card pipelines are warm, printed as `MTPWARM ...` on stderr.
+    let warm_n: usize = std::env::var("STRATA_BENCH_MTP_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut emitted, mut t_warm, mut drafts_warm, mut stopped) = (0usize, None, (0u64, 0u64), false);
+    // An accepted draft: already in the caches, and `logits` are those after it.
+    let mut ahead: Option<u32> = None;
+    for i in 0..n {
+        let (next, cached) = match ahead.take() {
+            Some(d) => (d, true),
+            None if logits.is_empty() => (m.take_argmax().expect("nemochonk: no token after the last verify"), false),
+            None => { m.clear_argmax(); (crate::ops::argmax(&logits) as u32, false) }
+        };
+        if eos.contains(&next) { stopped = true; break; }
+        if !emit(next) { break; }
+        emitted += 1;
+        if warm_n > 0 && emitted == warm_n { t_warm = Some(std::time::Instant::now()); drafts_warm = m.drafts; }
+        if cached { continue; }
+        if draft_step(m, next, i, n, eos, &mut logits, &mut ahead)? { continue; }
+        if i + 1 < n { logits = m.step(next)?; }
+    }
+    if let Some(t0) = t_warm && emitted > warm_n {
+        let dt = t0.elapsed().as_secs_f64();
+        let toks = emitted - warm_n;
+        let (a, ok) = (m.drafts.0 - drafts_warm.0, m.drafts.1 - drafts_warm.1);
+        eprintln!("MTPWARM tokens {toks} in {dt:.3} s = {:.2} tok/s, drafts {ok}/{a} ({:.1}%), step_ms {:.2}",
+            toks as f64 / dt, 100.0 * ok as f64 / a.max(1) as f64, if a > 0 { dt * 1e3 / a as f64 } else { 0.0 });
+    }
+    Ok(stopped)
+}
+
+/// The draft-and-verify step of a plain greedy loop at token `i` of `n` after emitting `next`: drafts the token after
+/// `next` and checks both in one trunk pass, setting `ahead` and `logits` on an accepted draft (returns true: the
+/// caller continues), and leaving `logits` after the kept token when a draft was rejected. Returns false when no
+/// verification ran (no draft block, no room, or the draft is an end token), and the caller steps `next`.
+fn draft_step(m: &mut NemoModel, next: u32, i: usize, n: usize, eos: &[u32], logits: &mut Vec<f32>, ahead: &mut Option<u32>) -> Result<bool> {
+    if i + 2 >= n || !m.mtp_ready() { return Ok(false); }
+    let d = m.mtp_draft(next)?;
+    if eos.contains(&d) { return Ok(false); }
+    let (ok, l) = m.mtp_verify_top(next, d)?;
+    *logits = l;
+    if ok { *ahead = Some(d); }
+    Ok(true)
 }
 
 /// Reads the prompt's next tokens `ids`; without room on the card for its rows the error of a prompt longer than the
@@ -293,6 +367,9 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     let logits = read(&mut m, &ids, ids.len())?;
     // A raw prompt: the text of every part is printed, the marker tokens ([THINK] first, [/THINK], [TOOL_CALLS]) are not.
     let (out, _, full) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+    if m.drafts.0 > 0 {
+        crate::say!("\nMTP drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
+    }
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
     full.map_or(Ok(()), Err)

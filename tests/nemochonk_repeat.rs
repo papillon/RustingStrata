@@ -3,15 +3,23 @@
 //! decode swaps experts between VRAM and the CPU, and the two round differently.
 use rusting_strata::{deepseek::mat, gguf::{Gguf, MoeOptions}, nemochonk::{chat, forward::NemoModel}, ops::argmax, tokenizer::Tokenizer};
 
-/// Logit bits after the prompt and after each of `n` greedy tokens.
-fn run(m: &mut NemoModel, ids: &[u32], n: usize) -> Vec<Vec<u32>> {
+/// Logit bits after the prompt and after each pass of `n` greedy tokens. With the draft block (`STRATA_NEMO_MTP=1`) a pass checks a
+/// draft and keeps one or two tokens; `drafts` counts them and the accepted ones.
+fn run(m: &mut NemoModel, ids: &[u32], n: usize, drafts: &mut (usize, usize)) -> Vec<Vec<u32>> {
     m.reset();
     let mut logits = m.prefill(ids).unwrap();
     let mut out = vec![];
-    for _ in 0..n {
+    let mut i = 0;
+    while i < n {
         let next = argmax(&logits) as u32;
         out.push(logits.iter().map(|x| x.to_bits()).collect());
-        logits = m.step(next).unwrap();
+        i += 1;
+        if !m.mtp_ready() { logits = m.step(next).unwrap(); continue; }
+        let d = m.mtp_draft(next).unwrap();
+        let (ok, l) = m.mtp_verify(next, d).unwrap();
+        drafts.0 += 1;
+        if ok { drafts.1 += 1; i += 1; }
+        logits = l;
     }
     out.push(logits.iter().map(|x| x.to_bits()).collect());
     out
@@ -43,16 +51,21 @@ fn a_repeated_prompt_gives_the_same_logits_with_fixed_experts() {
     let long = tok.encode(&"The harbour master lists the repairs in order of cost, and the keeper writes down the weather. ".repeat(12)).unwrap();
     let other = tok.encode("Schreibe ein kurzes Gedicht über den Winter in Hamburg.").unwrap();
     assert!(short.len() < 48 && long.len() >= 48);
-    let first = [run(&mut m, &short, 48), run(&mut m, &long, 48)];
+    let mut drafts = (0, 0);
+    let first = [run(&mut m, &short, 48, &mut drafts), run(&mut m, &long, 48, &mut drafts)];
     // Fast mode's K/V rows on the card grow with a prompt past the indexer's 2,048 keys: that must not cost an expert its slot.
     let grown: Vec<u32> = long.iter().copied().cycle().take(12_000).collect();
     for round in 0..2 {
-        run(&mut m, if round == 1 && arena { &grown } else { &other }, 48);
+        run(&mut m, if round == 1 && arena { &grown } else { &other }, 48, &mut drafts);
         for (ids, want) in [&short, &long].into_iter().zip(&first) {
-            let got = run(&mut m, ids, 48);
+            let got = run(&mut m, ids, 48, &mut drafts);
             let at = got.iter().zip(want).position(|(a, b)| a != b);
             assert_eq!(at, None, "round {round}, {} prompt tokens: the logits differ from this step on", ids.len());
         }
     }
     assert_eq!(mat::dev_info().map(|d| d.1), slots, "an expert was uploaded after the placement was settled");
+    if m.mtp_ready() {
+        eprintln!("drafts accepted {}/{}", drafts.1, drafts.0);
+        assert!(drafts.1 > 0 && drafts.1 < drafts.0, "the runs must cover accepted and rejected drafts");
+    }
 }

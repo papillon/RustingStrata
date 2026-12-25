@@ -164,7 +164,7 @@ fn check_gdp(g: &dyn Backend, ring: bool) {
             g.nemo_conv_state(qb.addr(), cb.addr(), ch, nt).unwrap();
             let scale = 1.0 / (dk as f32).sqrt();
             if ring {
-                g.nemo_gdp_ring(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), rb.addr(), h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
+                g.nemo_gdp_ring(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), rb.addr(), 0, h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
             } else {
                 g.nemo_gdp_scan(mb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), nb.addr(), sb.addr(), ob.addr(), h, dk, dv, r, nt, ch, scale, eps, None).unwrap();
             }
