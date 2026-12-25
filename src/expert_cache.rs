@@ -1467,6 +1467,8 @@ pub(crate) mod tests {
         pub(crate) pinned: std::sync::Mutex<Vec<(usize, usize)>>,
         unpinned: std::sync::Mutex<usize>,
     }
+    // What other programs hold of a test thread's card (`StubCard`): the kernel driver counts it, this process does not.
+    thread_local! { pub(crate) static OTHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     /// A card of `size` bytes that binds memory in portions (`portions_stub`).
     struct StubCard {
         size: usize,
@@ -1721,6 +1723,7 @@ pub(crate) mod tests {
         }
         fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok(self.card.as_ref().map_or((1 << 30, 2 << 30), |c| (c.size - c.used(), c.size))) }
         fn mem_used(&self) -> Option<usize> { self.card.as_ref().map(|c| c.used()).or(self.used) }
+        fn free_now(&self) -> Option<usize> { self.card.as_ref().map(|c| c.size.saturating_sub(c.used() + OTHERS.get())) }
         fn sync(&self) -> anyhow::Result<()> { if let Some(g) = &self.rows { g.run(); } Ok(()) }
         fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
             let v = vec![0u32; words.max(1)].into_boxed_slice();

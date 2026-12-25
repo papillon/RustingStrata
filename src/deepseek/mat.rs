@@ -2094,6 +2094,79 @@ pub(crate) mod dev {
         tier_set(None);
     }
     #[test]
+    fn what_other_programs_take_of_the_reserve_costs_as_many_experts_and_no_more() {
+        use crate::expert_cache::tests::{vulkan_portions_stub, OTHERS};
+        // A card full with 40 experts of 16 MiB, four a portion, and rows of 256 MiB: nothing is left but what stays free.
+        let (mib, unit, n, ctx) = (1usize << 20, 16usize << 20, 40usize, 1024usize);
+        let data: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; unit]).collect();
+        let full = || {
+            OTHERS.set(0);
+            tier_set(None);
+            tier_plan(0, true);
+            let size = Dev::default().room_kept() + DECODE_ROOM + n * unit;
+            let mut d = Dev { free0: size, cache_limit: size / 2, ..Default::default() };
+            d.parts.push(test_part(vulkan_portions_stub(size), size / 4));
+            assert!(d.tier_open(unit));
+            for (i, m) in data.iter().enumerate() {
+                assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some());
+                d.ex.insert(m.as_ptr() as usize, i);
+                d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+            }
+            assert!(d.rows_ensure(&[(7, mib, false, 256)], ctx, 0, &mut |_| Some(())).unwrap());
+            assert_eq!((d.room_left(), d.exs.len()), (0, n));
+            d
+        };
+        let grow = |d: &mut Dev, rows: usize| d.rows_ensure(&[(7, mib, false, rows)], ctx, 0, &mut |_| Some(()));
+        let bound = || tier().unwrap().lock().unwrap().range.bound() / PORTION;
+        // Alone on the card, 4 MiB of rows take one portion.
+        let mut d = full();
+        assert!(grow(&mut d, 260).unwrap());
+        assert_eq!((d.exs.len(), bound()), (n - 4, 9));
+        // Another program holds 100 MiB of what stays free: they come back too, with the second portion.
+        let mut d = full();
+        OTHERS.set(100 * mib);
+        assert!(grow(&mut d, 260).unwrap());
+        assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+        // The next rows find 24 MiB there and take one portion for the rest.
+        assert!(grow(&mut d, 284).unwrap());
+        assert_eq!((d.exs.len(), bound()), (n - 8, 8));
+        assert!(grow(&mut d, 324).unwrap());
+        assert_eq!((d.exs.len(), bound()), (n - 12, 7));
+        // The buffers of a prompt chunk where the placement is settled, two portions of the arena free: one goes for them,
+        // and no expert leaves for what another program holds.
+        let mut d = full();
+        d.forget_rows(&[7]);
+        d.evict_to_arena(8 * unit);
+        OTHERS.set(100 * mib);
+        assert!(d.chunk_ensure(32 * mib, true, &mut |_| panic!("no expert may leave")));
+        assert_eq!((d.exs.len(), bound()), (n - 8, 10));
+        OTHERS.set(0);
+        assert!(d.chunk_ensure(32 * mib, true, &mut |_| Some(())));
+        assert_eq!((d.exs.len(), bound()), (n - 8, 9));
+        // Seven portions leave for 400 MiB. The arena takes back what the card has beside a decode step's buffers once the
+        // other program is gone, not before, and then no more.
+        let mut d = full();
+        OTHERS.set(400 * mib);
+        assert!(grow(&mut d, 260).unwrap());
+        assert_eq!((d.exs.len(), bound()), (n - 28, 3));
+        let t = std::time::Instant::now();
+        d.tier_regrow();
+        assert!(bound() == 3 && t.elapsed() < crate::backend::FREE_SETTLE / 2, "no wait for the other program");
+        OTHERS.set(0);
+        for _ in 0..2 { d.tier_regrow(); assert_eq!(bound(), 5); }
+        assert!(d.expert_fits(0, unit));
+        // Too little with the whole cache gone: the error's limit is what fits, and the experts' room comes back as far as it is there.
+        let mut d = full();
+        OTHERS.set(400 * mib);
+        let e = grow(&mut d, 600).unwrap_err();
+        assert_eq!(e.downcast_ref::<NoRoom>().unwrap().fits, 256 + n * unit / mib - 400);
+        assert_eq!((d.rows_cap(7, mib), d.exs.len()), (256, 0));
+        assert!(grow(&mut d, 256 + n * unit / mib - 400).unwrap());
+        OTHERS.set(0);
+        drop(d);
+        tier_set(None);
+    }
+    #[test]
     fn a_card_without_memory_in_portions_keeps_one_buffer_a_matrix_and_lends_nothing() {
         // The Vulkan backend's name, room for the arena, a planned slot size, but no `Backend::portions`.
         let unit = 1usize << 20;
@@ -2569,6 +2642,10 @@ pub(crate) mod dev {
             if self.lending { return; }
             if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
         }
+        /// `tier_grow` where the card has the room now, without a wait for memory that other programs still hold.
+        pub fn tier_regrow(&mut self) {
+            if tier().is_some() && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(); }
+        }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
         /// Give the lent slots' VRAM back to the arena (`lend`); `restore` takes slots for them again.
@@ -2748,7 +2825,8 @@ pub(crate) mod dev {
         /// leaves for it, only free portions of the arena.
         pub fn chunk_ensure(&mut self, need: usize, keep: bool, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> bool {
             let all = need + DECODE_ROOM;
-            if tier().is_none() || keep && self.room_left() + self.tier_free() < all + self.tier_portion() { return need <= self.room_for(need); }
+            let short = |d: &Dev| { let (own, card) = d.lacks(all); own.max(card) + d.tier_portion() > d.tier_free() };
+            if tier().is_none() || keep && short(self) { return need <= self.room_for(need); }
             need == 0 || self.make_room(all, &[], all, settle).is_ok()
         }
         /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
@@ -4716,6 +4794,24 @@ pub(crate) mod dev {
             }
             trip();
             p.be.get(&p.y, 0, yo).ok()
+        }
+        /// What the card lacks for `need` bytes beside what stays free (`room_kept`), by this process's count and by the
+        /// kernel driver's: not capped at `need`, since other programs may hold some of what stays free.
+        fn lacks(&self, need: usize) -> (usize, usize) {
+            let (be, want) = (&self.parts[0].be, need + self.room_kept());
+            let own = be.mem_used().map_or_else(|| need.saturating_sub(self.room_left()), |u| (want + u.saturating_sub(self.used0)).saturating_sub(self.free0));
+            (own, be.free_now().map_or(0, |f| want.saturating_sub(f)))
+        }
+        /// What must leave the card for `need` more bytes: what this process's count lacks, and where it lacks nothing what
+        /// the kernel driver's still does after the wait of `room_for`.
+        fn short_of(&self, need: usize) -> usize {
+            let t = std::time::Instant::now();
+            loop {
+                let (own, card) = self.lacks(need);
+                if own > 0 { return own; }
+                if card == 0 || t.elapsed() > crate::backend::FREE_SETTLE { return card; }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
         /// Bring the rows before `to` that the card lacks up from the host's copies (`kv_rows_f16`'s K and V, the indexer
         /// keys under `ikey`), into buffers that have the room.

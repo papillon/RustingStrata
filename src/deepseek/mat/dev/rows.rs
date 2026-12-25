@@ -45,7 +45,7 @@ impl Dev {
     }
     /// `release` for experts whose slots go back to the arena and not to the driver, so the budget stays: what the
     /// cache can hold is what the arena has free (`expert_fits`).
-    fn evict_to_arena(&mut self, bytes: usize) -> usize {
+    pub(super) fn evict_to_arena(&mut self, bytes: usize) -> usize {
         let budget = self.parts[0].budget;
         let freed = self.release(0, bytes);
         self.parts[0].budget = budget;
@@ -55,7 +55,7 @@ impl Dev {
     /// after Basalt's `ensure_positions`: each has an address range as long as the context of `ctx` tokens, and what
     /// is missing before its last row is bound in one piece, rounded up to the driver's granule
     /// (`Backend::bind_granule`), so nothing held moves. Where the card lacks the room, the planned copies are
-    /// settled (`settle`) and the least used experts leave the cache: as many as it takes, then all it can spare.
+    /// settled (`settle`) and the least used experts leave the cache, as many as it takes.
     /// While a prompt borrows the cache none leaves, its plan holds their addresses. An error when the room is not
     /// there (the driver itself would report none): nothing stays bound that was not before, and the cache takes
     /// its room back. Ok(false), and nothing done, on a device without memory in portions.
@@ -98,24 +98,30 @@ impl Dev {
     /// (`rows_ensure`, `chunk_ensure`).
     pub(super) fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<()> {
         let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
-        let (mut room, had) = (self.room_for(need), self.exs.len());
-        if room < need && !self.lending {
+        let (mut short, had) = (self.short_of(need), self.exs.len());
+        if short > 0 && !self.lending {
             settle(self).ok_or_else(|| anyhow::anyhow!("the planned expert copies did not settle"))?;
-            for all in [false, true] {
-                let want = if all { usize::MAX } else { need - room };
-                if let Some(t) = tier() {
+            // What is still short after a round, such as what other programs hold of the room that stays free, leaves
+            // in the next. All the rest only where a round freed nothing.
+            let mut all = false;
+            while short > 0 {
+                let want = if all { usize::MAX } else { short };
+                let gone = if let Some(t) = tier() {
                     let over = t.lock().unwrap_or_else(|e| e.into_inner()).over_by(want);
                     if over > 0 { self.evict_to_arena(over); }
                     self.compact();
-                    self.tier_give_back(want);
+                    self.tier_give_back(want)
                 } else {
-                    self.release(0, want);
+                    let n = self.release(0, want);
                     let _ = self.parts[0].be.sync_freed();
-                }
-                room = self.room_for(need);
-                if room >= need { break; }
+                    n
+                };
+                short = self.short_of(need);
+                if all { break; }
+                all = gone == 0;
             }
         }
+        let room = if short > 0 { self.room_for(need) } else { need };
         if room < need {
             // What `n` tokens take grows with `n`: the first count without room, by bisection.
             let takes = |n: usize| self.rows_growth(&rows.iter().map(|r| (r.0, r.1, r.2, r.3.min(n))).collect::<Vec<_>>()) + scr;
