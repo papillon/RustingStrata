@@ -40,6 +40,8 @@ STRATA_NEMO_FAST=1 STRATA_NEMO_DEVROUTE=1 STRATA_NEMO_MTP=1 rustingstrata serve 
   the load stops with an error; no target is left out.
 - Several adapters add up. Strength 0 gives the replies of the model without an adapter.
 - The factors stay in VRAM as F32, with the rank rounded up to 64, and the expert cache gets that much less.
+- `tools/convert_nemochonk_lora.py ADAPTER_DIR MODEL.gguf OUT.gguf` converts a PEFT adapter, with the checkpoint's names or
+  those of transformers, rsLoRA included.
 
 ## Adapter format
 
