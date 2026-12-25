@@ -227,8 +227,11 @@ pub(crate) mod dev {
         /// The first GPU's free bytes and heap usage when it was opened (`room_left`).
         free0: usize,
         used0: usize,
-        /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`): what the expert arena is sized to.
+        /// Absolute ceiling for the first GPU's weight budget (`STRATA_DS_GPU_EXPERTS`).
         cache_limit: usize,
+        /// The weight budget was set by hand (`STRATA_DS_GPU_EXPERTS`, `STRATA_DS_GPU_FRACTION`): `cache_limit` then binds the
+        /// arena of a card whose prompts borrow it, which else takes all the room there is.
+        by_hand: bool,
         /// Host pages registered with the first GPU (`HostPins`).
         pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
     }
@@ -1138,7 +1141,8 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit, ..Default::default() })
+        Some(Dev { parts, deepseek: layer_bytes.is_some(), free0: free.first().copied().unwrap_or(0), used0, cache_limit,
+            by_hand: gb.is_some() || std::env::var_os("STRATA_DS_GPU_FRACTION").is_some(), ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
@@ -1407,7 +1411,6 @@ pub(crate) mod dev {
             d
         };
         let mut d = dev();
-        assert_eq!([d.arena_limit(true), d.arena_limit(false)], [7 << 30, 4 << 30]);
         // Plain weights that fit take nothing of the reserve; larger ones what they lack, at most `give`, never past the cap.
         for (weights, give, budget) in [(3 << 30, 2 << 30, 4096), (4300 * mib, 2 << 30, 4300), (9 << 30, 1 << 30, 5120), (9 << 30, 6 << 30, 7168)] {
             let mut d = dev();
@@ -1423,6 +1426,50 @@ pub(crate) mod dev {
         // A chunk's buffers against what is left of the card beside what stays free (`room_kept`).
         let room = d.room_left();
         assert!(d.chunk_fits(room - 4096, 512, 2048) && !d.chunk_fits(room - 4096, 512, 2049));
+    }
+    #[test]
+    fn the_arena_fills_the_card_gives_way_to_rows_and_grows_back() {
+        // A card with room for 40 experts of 16 MiB beside a decode step's buffers and what stays free.
+        let (unit, n) = (16usize << 20, 40usize);
+        let dev = || {
+            let size = Dev::default().room_kept() + DECODE_ROOM + n * unit;
+            // The default share of the card and the reserve of the prompt's buffers leave the weights less than that.
+            let mut d = Dev { free0: size, cache_limit: size / 2, ..Default::default() };
+            d.parts.push(test_part(crate::expert_cache::tests::vulkan_portions_stub(size), size / 4));
+            d
+        };
+        let d = dev();
+        let all = DECODE_ROOM + n * unit;
+        assert_eq!([d.arena_limit(true), d.arena_limit(false)], [all, 0]);
+        // A budget set by hand holds, less the weights that are up.
+        let mut d = Dev { by_hand: true, ..d };
+        d.parts[0].bytes = unit;
+        assert_eq!(d.arena_limit(true), d.cache_limit - unit);
+        tier_plan(0, true);
+        let mut d = dev();
+        assert!(d.tier_open(unit));
+        let bound = || tier().unwrap().lock().unwrap().range.bound();
+        assert_eq!((d.room_left(), bound(), d.parts[0].budget), (DECODE_ROOM, n * unit, all));
+        let data: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; unit]).collect();
+        for m in &data { assert!(d.upload_expert(0, m, GgmlType::F32, 1, unit / 4, 1.0).is_some()); }
+        for (i, m) in data.iter().enumerate() {
+            d.ex.insert(m.as_ptr() as usize, i);
+            d.exs.push((i as u32, m.as_ptr() as usize, i as u64, 1.0));
+        }
+        assert!(!d.expert_fits(0, unit), "the card is full");
+        // Rows of 256 MiB fit beside the experts; twice as many take four portions of theirs.
+        let (per, ctx) = (1usize << 20, 1024usize);
+        assert!(d.rows_ensure(&[(7, per, false, 256)], ctx, 0).unwrap());
+        assert_eq!((d.room_left(), d.exs.len()), (0, n));
+        assert!(d.rows_ensure(&[(7, per, false, 512)], ctx, 0).unwrap());
+        assert_eq!((d.room_left(), d.exs.len(), bound()), (0, n - 16, (n - 16) * unit));
+        // The session ends, its rows go, and the arena is as large as before.
+        d.forget_rows(&[7]);
+        d.tier_grow();
+        assert_eq!((bound(), d.room_left()), (n * unit, DECODE_ROOM));
+        assert!(d.expert_fits(0, unit));
+        drop(d);
+        tier_set(None);
     }
     #[test]
     fn a_card_without_memory_in_portions_keeps_one_buffer_a_matrix_and_lends_nothing() {
@@ -1816,9 +1863,8 @@ pub(crate) mod dev {
             Some((now, self.tensor(id).ptr))
         }
         /// Give the expert cache of a single Vulkan card its arena (`SlotArena`) for slots of `unit` bytes, when it
-        /// has none yet: as large as the cache may get (the requested weight budget less what the budget already
-        /// counts; where prompts borrow nothing, the budget that leaves the reserve of their buffers), less what must stay
-        /// free for the session's rows. The budget becomes what the arena holds. False
+        /// has none yet: an address range as large as the cache may get (`arena_limit`), bound as far as the card has room
+        /// beside a decode step's buffers. The budget becomes what the arena holds. False
         /// where the cache keeps one buffer per matrix (another backend, more than one GPU, no room, no memory in
         /// portions, `Backend::portions`); prompts borrow nothing from it then.
         pub fn tier_open(&mut self, unit: usize) -> bool {
@@ -1827,13 +1873,13 @@ pub(crate) mod dev {
             self.reclaim();
             let unit = unit.next_multiple_of(SLOT_ALIGN);
             let keep = self.room_kept();
-            let want = self.arena_limit(TIER_LENDS.load(std::sync::atomic::Ordering::Relaxed)).saturating_sub(self.parts[0].bytes).min(self.room_left().saturating_sub(5 << 29)) / unit * unit;
+            let want = self.arena_limit(TIER_LENDS.load(std::sync::atomic::Ordering::Relaxed)) / unit * unit;
             if want < unit { return false; }
             let be = &*self.parts[0].be;
             let range = be.portions(want, PORTION, false).unwrap_or_else(|e| { crate::detail!("expert cache: no address range: {e:#}"); None });
             let Some(range) = range else { return false };
             let mut a = SlotArena::new(range, self.free0, self.used0, keep);
-            a.grow(be, 0);
+            a.grow(be, DECODE_ROOM);
             if a.free_bytes() < unit { return false; }
             crate::detail!("expert cache: an arena of {} MiB in portions of {} MiB, {} MiB bound, for slots of {} KiB", want >> 20, PORTION >> 20, a.free_bytes() >> 20, unit >> 10);
             let p = &mut self.parts[0];
@@ -1847,8 +1893,10 @@ pub(crate) mod dev {
         pub fn tier_portion(&self) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).range.portion()) }
         /// Give up to `want` bytes of free portions at the arena's end back to the driver (`SlotArena::give_back`).
         pub fn tier_give_back(&mut self, want: usize) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).give_back(want)) }
-        /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers.
-        fn tier_grow(&mut self) {
+        /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers; nothing while a
+        /// prompt borrows, whose buffers take that room.
+        pub fn tier_grow(&mut self) {
+            if self.lending { return; }
             if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
         }
         /// A free slot of `n` bytes in the arena, the lowest.
@@ -1985,9 +2033,17 @@ pub(crate) mod dev {
                 None => p.be.mem_info().map_or(0, |m| m.0.saturating_sub(keep)),
             }
         }
-        /// The weight bytes an arena may bring the first GPU to: where prompts borrow from it (`lends`) the reserve too,
-        /// else the budget, which leaves the reserve free.
-        fn arena_limit(&self, lends: bool) -> usize { if lends { self.cache_limit } else { self.parts[0].budget } }
+        /// The bytes of the largest arena. Where prompts borrow from it (`lends`) all the room of the card (`room_left`),
+        /// within a budget set by hand: the rows and buffers that need some of it later take it from the experts
+        /// (`make_room`, `lend`). Else what the budget has beside the weights, and 2.5 GiB of the room stay for the rows.
+        fn arena_limit(&self, lends: bool) -> usize {
+            let (p, room) = (&self.parts[0], self.room_left());
+            match (lends, self.by_hand) {
+                (true, false) => room,
+                (true, true) => room.min(self.cache_limit.saturating_sub(p.bytes)),
+                (false, _) => room.saturating_sub(5 << 29).min(p.budget.saturating_sub(p.bytes)),
+            }
+        }
         /// Before the first weight is up, on a single card: raise the weight budget to `weights` bytes by at most `give` of
         /// the reserve, for plain weights that do not fit beside the whole of it.
         pub fn reserve_give(&mut self, weights: usize, give: usize) {
@@ -3761,7 +3817,7 @@ pub(crate) mod dev {
             if done.is_err() {
                 for (r, &had) in rows.iter().zip(&had) { let _ = self.ranges[&r.0].unbind_from(had); }
                 self.parts[0].budget = budget;
-                if !self.lending { self.tier_grow(); }
+                self.tier_grow();
             }
             for (key, ..) in rows {
                 let r = &self.ranges[key];
@@ -3770,7 +3826,8 @@ pub(crate) mod dev {
             }
             done
         }
-        /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch take (`rows_ensure`).
+        /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch or of a prompt chunk's buffers take
+        /// (`rows_ensure`, `chunk_ensure`).
         fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
             let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
             let (mut room, had) = (self.room_for(need), self.exs.len());
@@ -3798,7 +3855,8 @@ pub(crate) mod dev {
                 return Err(NoRoom { fits, tokens: n, need, room }.into());
             }
             if self.exs.len() < had {
-                crate::say!("warning: the context of {n} tokens takes room from the expert cache, which now holds {} expert matrices in VRAM", self.exs.len());
+                crate::detail!("expert cache: {} matrices leave for {}, {} stay in VRAM", had - self.exs.len(),
+                    if n > 0 { format!("a context of {n} tokens") } else { format!("{} MiB of a prompt chunk's buffers", need >> 20) }, self.exs.len());
             }
             Ok(())
         }
