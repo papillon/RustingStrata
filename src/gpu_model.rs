@@ -1804,6 +1804,10 @@ impl<'a> GpuModel<'a> {
         let ram = crate::memory::available_ram().unwrap_or(0) as usize;
         let share = (crate::memory::total_ram().unwrap_or(0) / 4) as usize;
         let evict = want.min(ram.saturating_sub(2 << 30)).min(share);
+        let cache_range = range.start..range.end + (mtp && c.eagle3.is_none()) as usize;
+        // `--arena`: the experts move to host memory the GPU copies from before the cache is planned and filled (the host
+        // K/V caches above have their memory already).
+        if auto.is_some() && arena_bytes > pf_slab_rest + (64 << 20) { home_experts(m, &*gpu, cache_range.clone()); }
         if want > 0 && evict == 0 && arena_bytes > pf_slab_rest + (64 << 20) {
             crate::say!("--chunk dynamic: no RAM to park the experts a prompt's buffer pushes out, so this load runs a fixed chunk");
         }
@@ -2050,6 +2054,11 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
+        // Last, so that every buffer of the load has its room first: the K/V caches of STRATA_KV_HOST take the same
+        // host-visible memory, at their full size, and a load that fails for VRAM is retried on a new device.
+        if let Some(ca) = cache.as_ref().filter(|ca| m.w.g.moe.arena && gpu.name() == "vulkan" && !ca.mapped() && !ca.fully_resident()) {
+            home_experts(m, &*gpu, (0..ca.layers_len()).filter(|&il| ca.layer(il).is_some()));
+        }
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, saved_cvec: false, sys_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
@@ -6003,6 +6012,8 @@ impl<'a> GpuModel<'a> {
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            // A token boundary: the experts of the last decode swaps enter their tables (`ExpertCache::adapt_async`).
+            cache.swap_poll(&*self.gpu)?;
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
@@ -6019,7 +6030,10 @@ impl<'a> GpuModel<'a> {
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
             if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
-                cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
+                // Decode swaps copy in place from the `--arena` host memory (`ExpertCache::adapt_async`);
+                // STRATA_SWAP_SYNC=1 copies them here as `adapt` does.
+                static SYNC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_SWAP_SYNC").is_some_and(|v| v != "0"));
+                if nt <= 8 && !*SYNC { cache.adapt_async(self.m, &*self.gpu, self.adapt_swaps)?; } else { cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?; }
             }
         }
         Ok(())
@@ -6198,6 +6212,57 @@ mod tests {
         } else {
             eprintln!("SKIP: no GPU backend");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The routed experts in host memory the GPU copies from (`--arena` on Vulkan) give every logit the bits of the
+    /// mapped file: a model with a third of its experts in VRAM, with none, two and all of its nine expert tensors moved
+    /// (host memory that runs out part way), and `--arena` as the engine loads it.
+    #[test]
+    fn arena_keeps_every_bit() {
+        let open = || crate::vulkan::Vk::new(0).map(|g| Box::new(g) as Box<dyn crate::backend::Backend>);
+        if !open().is_ok_and(|b| matches!(b.alloc_host_mapped(1 << 20), Ok(Some(_)))) { eprintln!("SKIP: no host memory a Vulkan device copies from in place"); return; }
+        let dir = std::env::temp_dir().join(format!("strata_moe_arena_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3moe_sized(&path, 3, 32);
+        let prompt: Vec<u32> = (0..600u32).map(|i| (i * i + 3 * i) % 8).collect();
+        // `slots`: a third of the experts in VRAM, else none.
+        let run = |gm: &mut GpuModel, slots: bool| -> Vec<u32> {
+            if slots {
+                let ca = gm.cache.as_mut().unwrap();
+                let third = ca.slot_bytes_total() / 3;
+                assert!(ca.resize(gm.m, &*gm.gpu, third).unwrap() && ca.resident_count() > 0 && !ca.fully_resident());
+            }
+            let mut out = gm.prefill(&prompt).unwrap();
+            for t in 0..24 { out.extend(gm.step(t % 8).unwrap()); }
+            assert!(out.iter().all(|v| v.is_finite()));
+            out.iter().map(|v| v.to_bits()).collect()
+        };
+        let g = Gguf::open(&path).unwrap();
+        let one = g.bytes(&g.tensors["blk.0.ffn_up_exps.weight"]).len();
+        let mut want = vec![];
+        for (cap, moved) in [(None, 0), (Some(one - 1), 0), (Some(one * 5 / 2), 2), (Some(usize::MAX), 9)] {
+            let m = Model::load(&g).unwrap();
+            let bk = open().unwrap();
+            if let Some(cap) = cap { assert_eq!(m.w.home_experts(&*bk, 0..3, cap), (moved * one, 9 * one)); }
+            let mut gm = GpuModel::load(&m, bk, 1024, 256, 0, 0).unwrap();
+            let got = run(&mut gm, true);
+            if cap.is_none() { want = got; } else { assert!(got == want, "{moved} tensors moved: the logits differ"); }
+        }
+        let ga = Gguf::open_with_moe_options(&path, crate::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+        let mut logits = vec![];
+        for g in [&g, &ga] {
+            let m = Model::load(g).unwrap();
+            let mut gm = GpuModel::load(&m, open().unwrap(), 1024, 256, usize::MAX / 2, 0).unwrap();
+            let up = m.w.layer(1, "ffn_up_exps.weight").unwrap().data;
+            let file = g.bytes(&g.tensors["blk.1.ffn_up_exps.weight"]);
+            if cfg!(target_os = "linux") { assert_eq!(up.as_ptr() != file.as_ptr(), g.moe.arena, "--arena moves the experts, nothing else does"); }
+            assert!(up == file);
+            logits.push(run(&mut gm, false));
+        }
+        assert!(logits[0] == logits[1], "--arena: the logits differ from the mapped file's");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6649,6 +6714,16 @@ mod tests {
             gm.reset().unwrap();
         });
     }
+}
+
+/// `--arena` on Vulkan: the routed experts of `layers` in host memory the GPU copies from (`Weights::home_experts`). A
+/// second call for layers that are there already does nothing.
+fn home_experts(m: &Model, gpu: &dyn Backend, layers: impl Iterator<Item = usize>) {
+    let layers: Vec<usize> = layers.collect();
+    if !m.w.g.moe.arena || gpu.name() != "vulkan" || crate::expert_cache::experts_in_place(m, gpu, layers.iter().copied()) { return; }
+    let t0 = std::time::Instant::now();
+    let (bytes, all) = m.w.home_experts(gpu, layers.into_iter(), usize::MAX);
+    crate::say!("arena: {} of {} MB of experts in host memory the GPU copies from, {:.1} s", bytes >> 20, all >> 20, t0.elapsed().as_secs_f64());
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned

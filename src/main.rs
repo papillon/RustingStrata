@@ -88,6 +88,8 @@ struct Engine {
     #[arg(long)]
     fast_cpu: bool,
     /// Load model weights into anonymous RAM when they fit with 6 GiB to spare. Pin for CUDA transfers when possible.
+    /// On a discrete Vulkan card the experts, as many as fit, go to RAM the GPU copies from directly.
+    /// NemoChonk on Vulkan: the experts alone.
     #[arg(long)]
     arena: bool,
     /// Pin CPU expert workers to physical cores and reserve the first core for the GPU driver thread (Linux).

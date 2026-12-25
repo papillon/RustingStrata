@@ -2206,6 +2206,21 @@ impl Backend for Vk {
         st.kcbs.push_back((cb, kv));
         Ok(kv)
     }
+    fn copy_async_done(&self, token: u64, block: bool) -> anyhow::Result<bool> {
+        if token == 0 || self.0.kq.is_none() { return Ok(true); }
+        let i = &self.0;
+        if block {
+            unsafe { i.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[i.ksem]).values(&[token]), u64::MAX) }?;
+            return Ok(true);
+        }
+        Ok(unsafe { i.dev.get_semaphore_counter_value(i.ksem) }? >= token)
+    }
+    fn mapped_buf(&self, data: &[u8]) -> Option<Buf> {
+        let st = self.0.st();
+        let p = data.as_ptr() as usize;
+        let (&a, &(_, len, addr)) = st.hosts.range(..=p).next_back()?;
+        (p - a + data.len() <= len).then(|| Buf::new(addr + (p - a) as u64, data.len(), ()))
+    }
     fn copy_async_wait(&self, token: u64) -> anyhow::Result<()> {
         if token == 0 || self.0.kq.is_none() { return Ok(()); }
         let mut st = self.0.st();

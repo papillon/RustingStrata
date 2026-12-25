@@ -406,6 +406,11 @@ pub trait Backend: Send {
     }
     /// Ops queued after this see the copies of `copy_async` `token` (0: nothing to wait for).
     fn copy_async_wait(&self, _token: u64) -> anyhow::Result<()> { Ok(()) }
+    /// Whether the copies of `copy_async` `token` are done; `block`: wait for them first.
+    fn copy_async_done(&self, _token: u64, _block: bool) -> anyhow::Result<bool> { Ok(true) }
+    /// `data` in `alloc_host_mapped` memory as a view of the device buffer behind it: the copy engines read it in place
+    /// (`copy_async`, `htod`, `htod_side_many`). None for any other memory.
+    fn mapped_buf(&self, _data: &[u8]) -> Option<Buf> { None }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside

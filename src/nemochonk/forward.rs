@@ -338,7 +338,6 @@ fn note_no_transfer_queue() {
 /// copy. The tensors after that stay where the file is (mapped, or in RAM when `--arena` read all of it). The returned
 /// buffers own the memory the `Mat`s of `layers` point into.
 fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backend::Buf> {
-    const SPARE: usize = 6 << 30;
     let Some(d) = crate::deepseek::mat::dev::get() else { return vec![] };
     let d = d.lock().unwrap();
     let Some(p) = d.parts.first() else { return vec![] };
@@ -351,13 +350,14 @@ fn expert_homes(g: &Gguf, layers: &mut [Layer], cap: usize) -> Vec<crate::backen
             let n = m.data.len();
             all += n;
             if full { continue; }
-            full = bytes + n > cap || crate::memory::available_ram().is_none_or(|r| (r as usize) < n + SPARE);
+            let t = &g.tensors[&format!("blk.{il}.{name}.weight")];
+            full = bytes + n > cap || crate::memory::available_ram().is_none_or(|r| (r as usize) < n + g.move_spare(t));
             let home = if full { None } else { p.be.alloc_host_mapped(n).unwrap_or_else(|e| { crate::say!("arena: {e:#}"); None }) };
             let Some((b, at)) = home else { full = true; continue };
             // SAFETY: `n` bytes of a live allocation nothing else uses yet. After the copy they are only read, and `b`
             // goes to `NemoModel::_homes`, which drops after every `Mat` of the model.
             let to = unsafe { std::slice::from_raw_parts_mut(at, n) };
-            if let Err(e) = g.move_out(&g.tensors[&format!("blk.{il}.{name}.weight")], to) {
+            if let Err(e) = g.move_out(t, to) {
                 crate::say!("arena: {e:#}");
                 full = true;
                 continue;

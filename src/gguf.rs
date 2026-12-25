@@ -397,6 +397,13 @@ impl Gguf {
         (&m.1, (*o as u64) + t.offset)
     }
 
+    /// The RAM that must stay free while `move_out` moves `t`: 6 GB, or 2 GB where `--arena` holds the file in anonymous
+    /// memory, whose pages each move gives back. That file was read with 6 GB to spare, so no tensor of a file that just
+    /// fits would pass the larger one.
+    pub fn move_spare(&self, t: &TensorInfo) -> usize {
+        if cfg!(target_os = "linux") && matches!(self.files[t.file].0.0, Bytes::Anon(_)) { 2 << 30 } else { 6 << 30 }
+    }
+
     /// Copy the bytes of `t` to `dst`, where its reader keeps them from now on, and give back the RAM the file held
     /// for them: the page cache of a mapped file, or the anonymous pages of `--arena`, which become a mapping of the
     /// file again (Linux; elsewhere an anonymous tensor is an error). `bytes` still returns the same bytes after it.
