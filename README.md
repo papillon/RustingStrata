@@ -1,172 +1,45 @@
-# RustingStrata
+# NemoChonk Nano 95B on a 16 GB Radeon, with Vulkan
 
-[![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
+This is the working branch `later` of a fork of [RustingStrata](https://github.com/RustingStudio/RustingStrata). It makes NemoChonk Nano fast on one 16 GB card with long prompts. Everything here is meant for upstream and goes there as pull requests. This branch is for trying it before that, and for building on it.
 
-RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
-that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
-step and no ggml, and it has a chat page and an OpenAI-compatible server.
+On an RX 9070 XT 16 GB, Ryzen 9 5950X, 64 GB DDR4, Linux with RADV, using the file below:
 
-Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, MiniCPM5, Recursive Flint, Gemma 4,
-DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, [Hy4.1-flash](docs/MODELS.md#hy41-flash), Inkling 2 Mini, Kolibri 1.1, GigaChat 4, Muse Glimmer 1.5, NemoChonk Nano, Kaze-T1 and Ternary Bonsai 2. The GGUF
-types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
-
-Version 1.8.8.
-
-## Numbers
-
-Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same
-file. Neither file fits in VRAM.
-
-| | RustingStrata | llama.cpp |
-|---|---|---|
-| UD-Q5_K_M (25.2 GiB), decode after a 4K prompt | **80.5 tok/s** | 64.4 |
-| UD-Q5_K_M, prefill of a 4K prompt | **1530 tok/s** | 1118-1122 |
-| UD-Q2_K_XL (11.7 GiB), decode after a 4K prompt | **113.4 tok/s** | 66.5 |
-| UD-Q2_K_XL, prefill of a 4K prompt | 2216 tok/s | ~2236 |
-
-### Many users at once
-
-`serve --parallel N` decodes the requests together in one batched forward (CUDA). The table is total decode tok/s on
-the same machine. The load script is `tools/loadtest.py`: N streamed chats at once, 128 reply tokens each, greedy.
-
-| Clients | Qwen3-4B, RustingStrata (Q4_K_M) | Qwen3-4B, vLLM 0.33 (bf16) | Qwen3.6-35B-A3B UD-Q5_K_M, RustingStrata |
-|---:|---:|---:|---:|
-| 1 | 91.3 | 36.7 | 49.0 |
-| 4 | 228.1 | 139.9 | 88.9 |
-| 16 | 799.0 | 520.1 | 100.7 |
-| 64 | 1698 | 1688-1765 | 129.3 |
-
-- vLLM runs bf16 weights and RustingStrata runs Q4_K_M, so the Qwen3-4B columns are not like for like.
-- The 27 GB MoE file does not fit on the 12 GB card, so vLLM was not run on it.
-- The MoE column moves by about 30% between runs on this machine.
-
-The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-## Install
-
-```powershell
-# Windows: installs to %LOCALAPPDATA%\Programs\RustingStrata, adds it to PATH, makes a Start menu entry
-irm https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.ps1 | iex
-```
-
-```bash
-# Linux x86_64: installs to ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.sh | sh
-
-# Arch Linux (AUR)
-yay -S rustingstrata-bin
-
-# From source (Rust 2024 edition; on Windows install the Visual Studio C++ Build Tools first)
-cargo build --release    # the binary is target/release/rustingstrata
-```
-
-Binaries are also on the [releases page](https://github.com/RustingStudio/RustingStrata/releases).
-
-`rustingstrata update` replaces the binary with the newest release. `rustingstrata update --check` only says whether
-one is out, and `serve` prints a line at start when one is. A binary from a package manager (the AUR package) is
-updated with that package manager.
-
-### GPU requirements
-
-`--gpu` picks CUDA when it loads, else Vulkan. `--backend cuda`, `--backend vulkan` or `--backend hip` chooses one.
-
-| Backend | Needs |
+| | |
 |---|---|
-| CUDA | An NVIDIA driver with the CUDA NVRTC library. Pascal (sm_61), Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
-| Vulkan | A Vulkan 1.3 driver with int8/16/64 and subgroup size 32 or a fixed 64. shaderFloat64 is used where present; without it (Intel Arc) the FP64-free kernel variants run, see [docs/INTEL_ARC.md](docs/INTEL_ARC.md). |
-| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
+| Reading an 8K prompt | 3500 tok/s |
+| Reading a 64K prompt | 3650 tok/s |
+| Answering, short chat with MTP | about 80 tok/s |
 
-- The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
-  use.
-- CUDA 13 dropped Pascal and Volta, so a P40 or a V100 needs the 12.x toolkit. Maxwell and older cards use Vulkan.
-- NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
-  under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
-- A Vulkan driver without one of the features is refused at start, with the list of what it lacks.
-- A user runs Inkling 2 Mini on an Intel Arc B580 with Vulkan.
+## Run it
 
-Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
+You need 64 GB of RAM, Linux and a recent Mesa. RDNA4 is what this is tested on.
 
-### Uninstall
-
-Delete the binary and the data folders. The models folder can be large: keep it if other tools use the files.
+1. Download from [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF): the folder `UD-Q4_K_XL` and the file `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`.
+2. Let the card use more of your RAM. By default Linux gives an AMD card at most half of it, and the 47 GB of experts do not fit in 32. Add `ttm.pages_limit=14680064` (56 GB) to the kernel command line and reboot. It also runs without this, but slower: a third of the experts then take a detour through the CPU. This is a limit, it does not reserve anything. [More about it](docs/what-we-tried/ram-limit.md)
+3. Build and start:
 
 ```bash
-rm ~/.local/bin/rustingstrata           # AUR: yay -R rustingstrata-bin
-rm -r ~/.cache/rusting_strata           # kernels, calibration, expert profiles
-rm -r ~/.local/share/rusting_strata     # downloaded models, usage stats
-```
-
-Windows (PowerShell):
-
-```powershell
-Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustingStrata", "$env:LOCALAPPDATA\rusting_strata"
-Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustingStrata.lnk"
-$d = "$env:LOCALAPPDATA\Programs\RustingStrata"
-[Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
-```
-
-`XDG_CACHE_HOME`, `XDG_DATA_HOME` and `--models-dir` move these folders: delete them where you pointed them. Models
-that the chat page found in the Hugging Face or llama.cpp cache stay there.
-
-## Quick start
-
-Run `rustingstrata` with no arguments, or double-click `rustingstrata.exe` on Windows. It starts a server on
-http://127.0.0.1:8080 and opens the chat page. The chat page downloads models from Hugging Face and switches between
-the models in your models folder.
-
-Any app that takes an OpenAI-compatible address can use `http://127.0.0.1:8080/v1` (Open WebUI, Jan, SillyTavern,
-code editors).
-
-`rustingstrata interface` asks a few questions in the terminal, prints the command they make and runs it.
-
-With flags:
-
-```bash
-M=path/to/model.gguf
-
-rustingstrata serve --gpu --open               # the chat page; it downloads models
-rustingstrata calibrate --model $M --dry-run   # preview what calibrate will measure
-rustingstrata calibrate --model $M             # once per model and machine: finds the fastest settings
-rustingstrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
-rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
-rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
-rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
-rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
-```
-
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
-usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
-[Kaze-T1](docs/MODELS.md#kaze-t1-10m-a7m) runs on the CPU without extra flags.
-
-## Docs
-
-- [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
-- [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
-- [HOSTING.md](docs/HOSTING.md): running a server for other people.
-- [RPC.md](docs/RPC.md): running the first layers on a GPU in another machine.
-- [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
-- [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
-  [benchmark history](docs/README.md#benchmark-history).
-- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
-  AMD notes, the HIP backend.
-- [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
-- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
-
-## Development
-
-```bash
+git clone -b later https://github.com/papillon/RustingStrata.git && cd RustingStrata
 cargo build --release
-cargo test --release      # GPU tests need the model: STRATA_MODEL=path/to/model.gguf
-python -I tools/parity.py $M --extra=--gpu --tag gpu   # agreement with llama.cpp (needs llama-server once)
+
+STRATA_NEMO_FAST=1 STRATA_NEMO_DEVROUTE=1 RADV_EXPERIMENTAL=transfer_queue \
+target/release/rustingstrata serve --gpu --backend vulkan --arena --ctx 262144 --vram-margin 1024 \
+  --model UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 
-CI only builds, so run the tests before a pull request.
+Fast mode rounds differently from the default path, so answers can differ slightly.
 
-The command line is in `src/main.rs`, the HTTP server in `src/serve.rs`, the CPU reference forward in `src/model.rs`
-and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `src/vulkan/` and `src/hip/`.
+## What is in it
 
-## License
+- NemoChonk: [#521](https://github.com/RustingStudio/RustingStrata/pull/521), [#531](https://github.com/RustingStudio/RustingStrata/pull/531) and [#594](https://github.com/RustingStudio/RustingStrata/pull/594), and on top of them experts chosen on the card, MTP drafts and short prompts that start faster
+- Prompts of other quantized models on RDNA3 and RDNA4: the int8 kernel runs up to twice as fast
+- Qwen4: faster long prompts and answers
 
-RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
-including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
-You may not sell RustingStrata itself.
+The commits are in order and each explains one step. [What we tried](docs/WHAT_WE_TRIED.md) lists what helped and what didn't.
+
+Many ideas come from [Basalt](https://github.com/jesdga95/basalt), which does this very well on NVIDIA cards.
+
+## Working on the same thing?
+
+Please say so before you build it again. [Issue #498](https://github.com/RustingStudio/RustingStrata/issues/498) upstream is a good place.
