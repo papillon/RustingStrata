@@ -344,6 +344,14 @@ pub trait Backend: Send {
     /// Wait on this backend's host-read signal from any thread. Keep the coherent mapping alive
     /// and free of later writes through the read. A failed wait never authorizes a read.
     fn signal_waiter(&self) -> Option<SignalWaiter> { None }
+    /// `dtod` copies (src, src_off, dst, dst_off, bytes) after every op queued so far, on a queue of their own beside
+    /// the ops queued after (Vulkan); a token for `copy_async_wait`. Default: in order, token 0.
+    fn copy_async(&self, copies: &[(&Buf, usize, &Buf, usize, usize)]) -> anyhow::Result<u64> {
+        for &(s, so, d, d_o, n) in copies { self.dtod(s, so, d, d_o, n)?; }
+        Ok(0)
+    }
+    /// Ops queued after this see the copies of `copy_async` `token` (0: nothing to wait for).
+    fn copy_async_wait(&self, _token: u64) -> anyhow::Result<()> { Ok(()) }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside

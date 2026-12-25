@@ -248,6 +248,11 @@ struct Inner {
     /// the compute family, which every buffer is shared between.
     tq: Option<vk::Queue>,
     qfs: [u32; 2],
+    /// A further queue of the transfer family for `copy_async` (the host-KV stage prefetch), its timeline semaphore and
+    /// command pool; None: `copy_async` copies in order (no transfer family, STRATA_VK_KQ=0, or no queue left).
+    kq: Option<vk::Queue>,
+    ksem: vk::Semaphore,
+    kpool: vk::CommandPool,
     /// Timeline semaphores signalled by each compute submit (`State::cval`) and transfer submit (`State::tval`).
     csem: vk::Semaphore,
     tsem: vk::Semaphore,
@@ -375,6 +380,11 @@ struct State {
     tval: u64,
     bwait: u64,
     twait: u64,
+    /// Last value signalled on `ksem`; the next compute submit waits for `ksem` to reach `kwait` (0: no wait);
+    /// `copy_async` command buffers with the `ksem` value at which they are free again.
+    kval: u64,
+    kwait: u64,
+    kcbs: std::collections::VecDeque<(vk::CommandBuffer, u64)>,
     /// `tval` after the last `beside`: the compute submit after the next `beside` waits for it.
     tlag: u64,
     /// `tval` after the last `copy_beside` / `copy_independent`: `copy_join` folds it into `twait`.
@@ -446,6 +456,8 @@ impl Drop for Inner {
             self.dev.destroy_command_pool(st.tpool, None);
             self.dev.destroy_semaphore(self.csem, None);
             self.dev.destroy_semaphore(self.tsem, None);
+            self.dev.destroy_semaphore(self.ksem, None);
+            self.dev.destroy_command_pool(self.kpool, None);
             for &p in st.pipes.values() { self.dev.destroy_pipeline(p, None) }
             self.dev.destroy_pipeline_layout(self.layout, None);
             self.dev.destroy_device(None);
@@ -645,10 +657,21 @@ impl Vk {
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
         if cond { f = f.push_next(&mut fcr) }
-        let prio = [1.0];
-        let tf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
+        // The transfer-only family (copy engines; RADV exposes it with radv_enable_transfer_queue=true): queue 0 takes
+        // the copies inside `beside` unless STRATA_VK_NO_TQ, the next one `copy_async` unless STRATA_VK_KQ=0.
+        let tfam = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
-            .filter(|_| std::env::var_os("STRATA_VK_NO_TQ").is_none()).map(|i| i as u32);
+            .map(|i| i as u32);
+        let tf = tfam.filter(|_| std::env::var_os("STRATA_VK_NO_TQ").is_none());
+        // STRATA_VK_KQ=compute: `copy_async` on queue 1 of the compute family instead (a measurement: RADV runs it as a
+        // compute-shader copy that hardly overlaps the kernels).
+        let kq_compute = std::env::var("STRATA_VK_KQ").is_ok_and(|v| v == "compute") && qfp[qf as usize].queue_count > 1;
+        let ki = if kq_compute { 1 } else { tf.is_some() as u32 };
+        let kf = if kq_compute { Some(qf) } else {
+            tfam.filter(|&f| std::env::var("STRATA_VK_KQ").map_or(true, |v| v != "0") && qfp[f as usize].queue_count > ki)
+        };
+        let nt = if kq_compute { tf.is_some() as u32 } else { ki + kf.is_some() as u32 };
+        if let Some(f) = kf { crate::detail!("vulkan: copy_async on queue {ki} of family {f}"); }
         // STRATA_VK_PRIORITY=low|medium|high: the compute queue's global priority, so a desktop on the same GPU stays
         // smooth (low). Without the driver extension it is ignored with a warning.
         let gp = std::env::var("STRATA_VK_PRIORITY").ok().and_then(|v| match v.as_str() {
@@ -661,7 +684,9 @@ impl Vk {
         if gp.is_some() && gp_ext.is_none() { crate::say!("warning: this driver has no queue priorities; STRATA_VK_PRIORITY ignored"); }
         let gp = gp.filter(|_| gp_ext.is_some());
         let mut gpi = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(gp.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM));
-        let mut qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
+        let prio2 = [1.0, 1.0];
+        let mut qi: Vec<_> = [qf].into_iter().chain(tfam.filter(|_| nt > 0))
+            .map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(if f == qf { &prio2[..1 + kq_compute as usize] } else { &prio2[..nt as usize] })).collect();
         let base_exts = exts.len();
         if let (Some(_), Some(n)) = (gp, gp_ext) { qi[0] = qi[0].push_next(&mut gpi); exts.push(n.as_ptr()); }
         let mut dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
@@ -669,18 +694,22 @@ impl Vk {
         if gp.is_some() && dev.is_err() {
             // High priority may need privileges (VK_ERROR_NOT_PERMITTED): the default queue then.
             crate::say!("warning: the driver refused STRATA_VK_PRIORITY ({:?}); default priority", dev.as_ref().err().unwrap());
-            qi[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio);
+            qi[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio2[..1 + kq_compute as usize]);
             exts.truncate(base_exts);
             dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
                 .enabled_extension_names(&exts).push_next(&mut f), None) };
         }
         let dev = dev.with_context(|| format!("create device {name}"))?;
         let queue = unsafe { dev.get_device_queue(qf, 0) };
+        let kq = kf.map(|f| unsafe { dev.get_device_queue(f, ki) });
+        let kpool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(kf.unwrap_or(qf))
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }?;
         let tq = tf.map(|f| unsafe { dev.get_device_queue(f, 0) });
         let tpool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(tf.unwrap_or(qf)), None) }?;
         let mut sti = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
         let csem = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut sti), None) }?;
         let tsem = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut sti), None) }?;
+        let ksem = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut sti), None) }?;
         let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
         // Workgroup shared memory of a pipeline may not exceed this. Volta has 48 KB: gemmi_dp's KS = 16
         // specialization needs exactly 49152 (the 49168-byte request of the pre-fix gemmi_dp crossed it and lost the
@@ -701,7 +730,7 @@ impl Vk {
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
-            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
+            tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, kval: 0, kwait: 0, kcbs: Default::default(),
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -718,7 +747,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, gfx12, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.or(kf.filter(|&f| f != qf)).unwrap_or(qf)], kq, ksem, kpool, csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, gfx12, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -832,7 +861,7 @@ impl Inner {
             | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
         let size = buffer_size(bytes);
         let mut bi = vk::BufferCreateInfo::default().size(size).usage(usage);
-        if self.tq.is_some() { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
+        if self.qfs[0] != self.qfs[1] { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
@@ -958,15 +987,19 @@ impl Inner {
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
+        let (mut wv, mut ws) = (Vec::with_capacity(2), Vec::with_capacity(2));
+        if st.twait > 0 { wv.push(st.twait); ws.push(self.tsem); }
+        if st.kwait > 0 { wv.push(st.kwait); ws.push(self.ksem); }
+        let wst = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
         submit_signal(&mut st.cval, |signal| {
-            let (wv, sv, ws, ss, wst) = ([st.twait], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
-            let n = (st.twait > 0) as usize;
-            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv[..n]).signal_semaphore_values(&sv);
-            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws[..n]).wait_dst_stage_mask(&wst[..n])
+            let (sv, ss) = ([signal], [self.csem]);
+            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
                 .signal_semaphores(&ss).push_next(&mut tl);
             unsafe { self.dev.queue_submit(self.queue, &[si], fence) }
         })?;
         st.twait = 0;
+        st.kwait = 0;
         st.busy = true;
         if wait {
             // A fence also covers every earlier submission on the queue; the transfer queue's copies are waited too.
@@ -1732,6 +1765,55 @@ impl Backend for Vk {
     fn signal_waiter(&self) -> Option<SignalWaiter> {
         let inner = Arc::clone(&self.0);
         Some(Arc::new(move |signal| inner.wait_signal(signal)))
+    }
+    fn copy_async(&self, copies: &[(&Buf, usize, &Buf, usize, usize)]) -> anyhow::Result<u64> {
+        let Some(q) = self.0.kq else {
+            for &(s, so, d, d_o, n) in copies { self.dtod(s, so, d, d_o, n)?; }
+            return Ok(0);
+        };
+        let i = &self.0;
+        let mut st = i.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "copy_async inside a graph, batch or beside");
+        // After everything queued so far: submit it, the copy waits for its value of `csem`.
+        i.submit(&mut st, None, false)?;
+        let after = st.cval;
+        let done = unsafe { i.dev.get_semaphore_counter_value(i.ksem) }?;
+        let cb = match st.kcbs.front() {
+            Some(&(c, v)) if v <= done => {
+                st.kcbs.pop_front();
+                unsafe { i.dev.reset_command_buffer(c, vk::CommandBufferResetFlags::empty()) }?;
+                c
+            }
+            _ => unsafe { i.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(i.kpool).command_buffer_count(1)) }?[0],
+        };
+        unsafe { i.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }?;
+        for &(s, so, d, d_o, n) in copies {
+            ensure!(so + n <= s.len() && d_o + n <= d.len(), "copy_async: {n} bytes out of range");
+            if n == 0 { continue; }
+            let (sb, sbo) = st.find(s.addr() + so as u64, n)?;
+            let (db, dbo) = st.find(d.addr() + d_o as u64, n)?;
+            unsafe { i.dev.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy::default().src_offset(sbo).dst_offset(dbo).size(n as u64)]) };
+        }
+        unsafe { i.dev.end_command_buffer(cb) }?;
+        st.kval += 1;
+        let (wv, sv, ws, ss, wst) = ([after], [st.kval], [i.csem], [i.ksem], [vk::PipelineStageFlags::TRANSFER]);
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+        let cbs = [cb];
+        let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
+            .signal_semaphores(&ss).push_next(&mut tl);
+        unsafe { i.dev.queue_submit(q, &[si], vk::Fence::null()) }?;
+        let kv = st.kval;
+        st.kcbs.push_back((cb, kv));
+        Ok(kv)
+    }
+    fn copy_async_wait(&self, token: u64) -> anyhow::Result<()> {
+        if token == 0 || self.0.kq.is_none() { return Ok(()); }
+        let mut st = self.0.st();
+        ensure!(st.rec.is_none() && !st.batch && !st.beside, "copy_async_wait inside a graph, batch or beside");
+        // The work queued so far does not wait for the copy; the next submit does.
+        self.0.submit(&mut st, None, false)?;
+        st.kwait = st.kwait.max(token);
+        Ok(())
     }
     fn beside_join(&self) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return Ok(()); }

@@ -32,6 +32,8 @@ const STAGE: usize = 16;
 /// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
 /// staged, 894/892 in place. The logits are bit-identical either way.
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+/// STRATA_KV_STAGE=full: every host-KV layer copies its whole cache prefix in order (the state before `copy_async`).
+static KV_STAGE_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_KV_STAGE").is_ok_and(|v| v == "full"));
 static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
@@ -363,7 +365,10 @@ impl GpuModel<'_> {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
                 self.kv_room(ch.len())?;
-                self.prefill_chunk(ch, None, None)?;
+                self.kv_more.set(i + 1 < nchunks);
+                let r = self.prefill_chunk(ch, None, None);
+                self.kv_more.set(false);
+                r?;
                 crate::term::prefilled(ch.len());
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }
@@ -913,6 +918,18 @@ impl GpuModel<'_> {
             })?;
             Ok(marks)
         };
+        // STRATA_KV_HOST: the attention layers whose cache prefix goes through `kv_stage`. Unless STRATA_KV_STAGE=full,
+        // the prefix rows earlier chunks wrote are copied beside the work after the previous such layer's attention
+        // (`copy_async`), so only this chunk's rows are copied in order.
+        let stage_pref = self.kv_stage.is_some() && !*KV_STAGE_FULL && rows.is_none();
+        let host_layers: Vec<usize> = if stage_pref {
+            self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly))
+                .filter(|(il, ly)| matches!(ly.mixer, Mixer::Attn { .. }) && crate::host_attn::on_host(*il)).map(|(il, _)| il).collect()
+        } else { vec![] };
+        let kvb = |n: usize| g.kv_words(n * kv, hd) * 2;
+        let kvb_v = |n: usize| g.kv_words_v(n * kv, hd) * 2;
+        let seq = self.kv_seq.get() + 1;
+        self.kv_seq.set(seq);
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -1195,8 +1212,19 @@ impl GpuModel<'_> {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
                             // K and V may have types of their own (`--k`, `--v`), so rows of different sizes.
                             let rows = (self.pos + t) * kv;
-                            g.dtod(&kc[self.cur], 0, sk, 0, (g.kv_words(rows, hd) * 2).min(sk.len()))?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, (g.kv_words_v(rows, hd) * 2).min(sv.len()))?;
+                            let bytes = (g.kv_words(rows, hd) * 2).min(sk.len());
+                            let bytes_v = (g.kv_words_v(rows, hd) * 2).min(sv.len());
+                            // Rows 0 .. `done` are there already: the prefetch of this layer (waited for), or none.
+                            let (done, done_v) = match self.kv_pref.take() {
+                                Some((s, pl, n, tok, sq)) => {
+                                    g.copy_async_wait(tok)?;
+                                    if sq == seq && s == self.cur && pl == il && n <= self.pos { (kvb(n).min(bytes), kvb_v(n).min(bytes_v)) } else { (0, 0) }
+                                }
+                                None => (0, 0),
+                            };
+                            g.dtod(&kc[self.cur], done, sk, done, bytes - done)?;
+                            g.dtod(&vc[self.cur], done_v, sv, done_v, bytes_v - done_v)?;
+                            pp.mark(&**g, pf_prof::STAGE)?;
                             (sk.addr(), sv.addr())
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
@@ -1217,6 +1245,21 @@ impl GpuModel<'_> {
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
+                    // The staging pair is free again: prefetch the next host layer's rows that are final already
+                    // (earlier chunks' for a later layer of this chunk; with this chunk's for the first layer of the next).
+                    if let (Some((sk, sv)), Some(k)) = (&self.kv_stage, host_layers.iter().position(|&x| x == il)) {
+                        let next = match host_layers.get(k + 1) {
+                            Some(&nl) => Some((nl, self.pos, seq)),
+                            None if self.kv_more.get() => Some((host_layers[0], self.pos + t, seq + 1)),
+                            None => None,
+                        };
+                        if let Some((nl, n, sq)) = next.filter(|&(_, n, _)| n > 0) {
+                            let Mixer::Attn { kc: nkc, vc: nvc, .. } = &self.layers[nl - self.first].mixer else { unreachable!() };
+                            let (b, bv) = (kvb(n).min(sk.len()), kvb_v(n).min(sv.len()));
+                            let tok = g.copy_async(&[(&nkc[self.cur], 0, sk, 0, b), (&nvc[self.cur], 0, sv, 0, bv)])?;
+                            self.kv_pref.set(Some((self.cur, nl, n, tok, sq)));
+                        }
+                    }
                 }
             }
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
