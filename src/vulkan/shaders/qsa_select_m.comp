@@ -1,0 +1,139 @@
+#version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+// qsa_select for decode and verify steps over many workgroups: the cells of qsa_select (cell lists only, mw = 0), in
+// five launches (PASS 0 .. 4) of G x rows workgroups. Workgroup x of row y takes the blocks [x S, x S + S) of the
+// row (S = nb / G rounded up to a multiple of 4), so a pass over a row runs on G compute units instead of one.
+// - PASS 0, 1, 2: the histogram of digit PASS (bits 21.., 10.., 0.. as qsa_select) of the slice's blocks that match
+//   the threshold so far, added into the row's global histogram H[PASS]. Each workgroup first works out the
+//   threshold so far from H[0 .. PASS - 1] (the same walk as qsa_select, the same result in every workgroup);
+// - PASS 3: the final threshold (thr, kk, and the mask hi of the digits used: the walk stops at a bin taken whole, as
+//   qsa_select_d), and the slice's counts of blocks above it and equal to it into C[x];
+// - PASS 4: each slice's blocks to keep, at their rank: the counts of the slices before it plus the rank within it.
+//   Workgroup 0 writes the tail and the count and zeroes H for the next call (no workgroup of PASS 4 reads H).
+// Scratch of a row at h + y * QSA_M_ROW words: H (3 x 2048), state (thr, kk, hi), C (2 x 64). H starts zeroed.
+// The score row must start 16-byte aligned, nbs be a multiple of 4, G <= 64 and a slice under 65536 blocks (the caller
+// checks). RX 9070 XT, 245K positions, G = 16: 1 row 9.3 us against qsa_select's 86.6.
+layout(constant_id = 1) const uint PASS = 0;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4 { uvec4 v[]; };
+layout(push_constant) uniform P { U4 score; I32 sel; U32 h; I32 step; int r0; uint nbs; uint top; uint sst; } p;
+const uint QSA_M_ROW = 3 * 2048 + 8 + 128, ST = 3 * 2048, CO = 3 * 2048 + 8;
+shared uint hist[2048], sthr, skk, sall;
+shared uint ws[32];
+
+// Exclusive prefix sum over the workgroup; tot gets the total.
+uint block_scan(uint v, out uint tot) {
+    uint x = W64 ? warp_scan(v) : subgroupInclusiveAdd(v), w = WARP;
+    barrier();
+    if (LANE == 31) ws[w] = x;
+    barrier();
+    if (w == 0) ws[LANE] = W64 ? warp_scan(ws[LANE]) : subgroupInclusiveAdd(ws[LANE]);
+    barrier();
+    tot = ws[31];
+    return x - v + (w > 0 ? ws[w - 1] : 0);
+}
+
+// One digit of the walk from the row's global histogram H[d]: thr, kk, hi as qsa_select's; true if its bin is taken whole.
+bool resolve(uint ho, uint d, inout uint thr, inout uint kk, inout uint hi) {
+    uint tid = gl_LocalInvocationID.x, sh = d == 0 ? 21 : d == 1 ? 10 : 0, nbin = d == 2 ? 1024 : 2048;
+    bool own = 2 * tid < nbin;
+    uint hb = nbin - 1 - 2 * min(tid, nbin / 2 - 1), h1 = own ? p.h.v[ho + d * 2048 + hb] : 0, h0 = own ? p.h.v[ho + d * 2048 + hb - 1] : 0, tot;
+    uint e = block_scan(h1 + h0, tot);
+    if (own && e < kk && e + h1 + h0 >= kk) {
+        bool first = e + h1 >= kk;
+        uint k2 = kk - (first ? e : e + h1);
+        sthr = thr | (first ? hb : hb - 1) << sh; skk = k2; sall = (first ? h1 : h0) == k2 ? 1 : 0;
+    }
+    barrier();
+    thr = sthr; kk = skk; hi |= (nbin - 1) << sh;
+    bool all = sall != 0;
+    barrier();
+    return all;
+}
+
+void main() {
+    uint x = gl_WorkGroupID.x, G = gl_NumWorkGroups.x, r = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x, n = gl_WorkGroupSize.x;
+    uint pos = uint(p.step.v[0] + p.r0) + r, nb = (pos + 1) / 4, so = r * p.sst, ho = r * QSA_M_ROW, uo4 = r * (p.nbs / 4);
+    if (nb <= p.top) {
+        if (PASS == 4 && x == 0 && tid == 0) p.sel.v[so] = -1;
+        return;
+    }
+    uint S = ((nb + G - 1) / G + 3) & ~3u, b0 = min(x * S, nb), b1 = min(b0 + S, nb);
+    uint thr = 0, hi = 0, kk = p.top;
+    if (PASS <= 3) {
+        bool done = false;
+        for (uint d = 0; d < min(PASS, 3u) && !done; d++) done = resolve(ho, d, thr, kk, hi);
+        if (PASS < 3) {
+            if (done) return;  // a bin taken whole before this digit: nothing more to count
+            uint sh = PASS == 0 ? 21 : PASS == 1 ? 10 : 0, nbin = PASS == 2 ? 1024 : 2048;
+            for (uint i = tid; i < 2048; i += n) hist[i] = 0;
+            barrier();
+            for (uint i0 = b0; i0 < b1; i0 += 4 * n) {  // the same trip count for every thread
+                uint q = i0 / 4 + tid;
+                uvec4 a = 4 * q < b1 ? p.score.v[uo4 + q] : uvec4(0);
+                [[unroll]] for (uint c = 0; c < 4; c++) {
+                    uint i = 4 * q + c, u = a[c];
+                    bool m = i < b1 && (u & hi) == thr;
+                    uint bin = (u >> sh) & (nbin - 1), lo = subgroupMin(m ? bin : ~0u);
+                    if (subgroupAll(!m || bin == lo)) {
+                        uint cnt = subgroupBallotBitCount(subgroupBallot(m));
+                        if (subgroupElect() && cnt > 0) atomicAdd(hist[lo], cnt);
+                    } else if (m) atomicAdd(hist[bin], 1);
+                }
+            }
+            barrier();
+            for (uint i = tid; i < nbin; i += n) if (hist[i] > 0) atomicAdd(p.h.v[ho + PASS * 2048 + i], hist[i]);
+            return;
+        }
+        // PASS 3: the slice's counts above and equal.
+        uint g = 0, e = 0;
+        for (uint i0 = b0; i0 < b1; i0 += 4 * n) {
+            uint q = i0 / 4 + tid;
+            uvec4 a = 4 * q < b1 ? p.score.v[uo4 + q] : uvec4(0);
+            [[unroll]] for (uint c = 0; c < 4; c++) {
+                uint i = 4 * q + c, u = a[c] & hi;
+                g += i < b1 && u > thr ? 1 : 0; e += i < b1 && u == thr ? 1 : 0;
+            }
+        }
+        uint tot;
+        block_scan(g << 16 | e, tot);  // a slice of up to 65535 blocks
+        if (tid == 0) {
+            p.h.v[ho + CO + 2 * x] = tot >> 16; p.h.v[ho + CO + 2 * x + 1] = tot & 0xffffu;
+            if (x == 0) { p.h.v[ho + ST] = thr; p.h.v[ho + ST + 1] = kk; p.h.v[ho + ST + 2] = hi; }
+        }
+        return;
+    }
+    // PASS 4
+    thr = p.h.v[ho + ST]; kk = p.h.v[ho + ST + 1]; hi = p.h.v[ho + ST + 2];
+    uint bg = 0, be = 0;  // apart: the blocks equal to thr in the slices before can pass 65535
+    for (uint j = 0; j < x; j++) { bg += p.h.v[ho + CO + 2 * j]; be += p.h.v[ho + CO + 2 * j + 1]; }
+    for (uint i0 = b0; i0 < b1; i0 += 4 * n) {
+        uint q = i0 / 4 + tid;
+        uvec4 a = 4 * q < b1 ? p.score.v[uo4 + q] : uvec4(0);
+        uint gm = 0, em = 0;
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            uint i = 4 * q + c, u = a[c] & hi;
+            if (i < b1 && u > thr) gm |= 1u << c;
+            if (i < b1 && u == thr) em |= 1u << c;
+        }
+        uint t2, xx = block_scan(bitCount(gm) << 16 | bitCount(em), t2);
+        uint gt = bg + (xx >> 16), eq = be + (xx & 0xffffu);
+        [[unroll]] for (uint c = 0; c < 4; c++) {
+            uint i = 4 * q + c;
+            bool gb = (gm >> c & 1u) != 0, eb = (em >> c & 1u) != 0;
+            if (gb || (eb && eq < kk)) {
+                uint o = gt + min(eq, kk);
+                for (uint m = 0; m < 4; m++) p.sel.v[so + 1 + 4 * o + m] = int(4 * i + m);
+            }
+            gt += gb ? 1 : 0; eq += eb ? 1 : 0;
+        }
+        bg += t2 >> 16; be += t2 & 0xffffu;
+    }
+    if (x == 0) {
+        for (uint q = 4 * nb + tid; q <= pos; q += n) p.sel.v[so + 1 + 4 * p.top + q - 4 * nb] = int(q);
+        if (tid == 0) p.sel.v[so] = int(4 * p.top + pos + 1 - 4 * nb);
+        for (uint i = tid; i < 3 * 2048; i += n) p.h.v[ho + i] = 0;
+    }
+}
