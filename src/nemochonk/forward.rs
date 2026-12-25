@@ -266,10 +266,24 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
     ty.gpu(backend) || ty == crate::quant::GgmlType::F16 && !expert
 }
 
+/// Whether the prompt products of dense matrix `name` take x in 8 bits (E4M3) in fast mode: the shared experts, the dense FFN and
+/// the projections into the recurrent layers, 87 % of the dense work. The outputs of the recurrent layers and the attention
+/// with its indexer keep f16: for their share of the work they moved the output's probabilities the most, on two texts at 64K.
+/// Development switch: `STRATA_NEMO_DENSE_F16=1` keeps all of them in f16 (A/B).
+fn f8x(g: &Gguf, name: &str) -> bool {
+    if !fast() || std::env::var_os("STRATA_NEMO_DENSE_F16").is_some() { return false; }
+    let Some((layer, part)) = name.strip_prefix("blk.").and_then(|n| n.split_once('.')) else { return false };
+    match part {
+        "ffn_up_shexp.weight" | "ffn_down_shexp.weight" | "ffn_up.weight" | "ffn_down.weight" => true,
+        "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_gate.weight" => g.tensors.contains_key(&format!("blk.{layer}.ssm_alpha.weight")),
+        _ => false,
+    }
+}
+
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
 /// A weight type without kernels on the open backend (for example, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
-/// bytes go to `packs`.
+/// bytes go to `packs`; a stored MXFP8 matrix (type 141 from the converter) is used as is.
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
@@ -290,6 +304,7 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Resul
     if !name.contains("_exps") {
         m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
             let mut d = d.lock().unwrap();
+            if f8x(g, name) { return d.upload_f8x(src, m.data, m.ty, m.rows, m.cols, m.scale, heap); }
             if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
         });
     }
