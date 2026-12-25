@@ -96,7 +96,7 @@ impl Dev {
     }
     /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch or of a prompt chunk's buffers take
     /// (`rows_ensure`, `chunk_ensure`).
-    fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
+    pub(super) fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
         let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
         let (mut room, had) = (self.room_for(need), self.exs.len());
         if room < need && !self.lending {
