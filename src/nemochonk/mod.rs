@@ -24,6 +24,8 @@ pub const RELU_CLAMP: f32 = 16.0;
 #[derive(Debug, Clone)]
 pub struct NemoConfig {
     pub n_layer: usize,
+    /// MTP draft blocks at the end of the file (`nextn_predict_layers`, at most 1; never part of the trunk).
+    pub n_mtp: usize,
     /// Prompt plus reply limit: `--ctx`, else the trained context.
     pub n_ctx: usize,
     pub n_embd: usize,
@@ -69,6 +71,7 @@ impl NemoConfig {
         let n_block = u("block_count")?;
         let n_mtp = g.get(&k("nextn_predict_layers")).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         ensure!(n_mtp < n_block, "{n_mtp} MTP blocks of {n_block}");
+        ensure!(n_mtp <= 1, "{n_mtp} MTP blocks: only a single draft block is supported");
         let n_layer = n_block - n_mtp;
         let (mut n_head_kv, mut n_ff, mut n_ff_exp) = (arr("attention.head_count_kv", n_block)?, arr("feed_forward_length", n_block)?, arr("expert_feed_forward_length", n_block)?);
         ensure!(n_head_kv.len() == n_block && n_ff.len() == n_block && n_ff_exp.len() == n_block, "per-layer metadata does not cover {n_block} blocks");
@@ -76,6 +79,7 @@ impl NemoConfig {
         let cfg = NemoConfig {
             n_ctx: crate::ctx_limit(u("context_length")?),
             n_layer,
+            n_mtp,
             n_embd: u("embedding_length")?,
             n_vocab: g.tensors.get("token_embd.weight").context("missing token_embd.weight")?.dims[1] as usize,
             n_head: u("attention.head_count")?,
@@ -168,5 +172,6 @@ mod tests {
         let mtp = config_file(5, Some(1));
         assert_eq!((mtp.n_layer, &mtp.n_head_kv, &mtp.n_ff, &mtp.n_ff_exp), (4, &plain.n_head_kv, &plain.n_ff, &plain.n_ff_exp));
         assert_eq!(config_file(4, Some(0)).n_layer, 4);
+        assert_eq!((plain.n_mtp, mtp.n_mtp, config_file(4, Some(0)).n_mtp), (0, 1, 0));
     }
 }

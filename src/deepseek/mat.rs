@@ -1907,6 +1907,13 @@ pub(crate) mod dev {
             Some(id)
         }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        /// The last use of the VRAM slot of the expert matrix at `data` and its device address; None without one.
+        /// The device address and bytes of a resident matrix (`gpu` kind on the first device), for cache prefetching.
+        pub fn mat_ptr(&self, m: &Mat) -> Option<(u64, usize)> {
+            let p = self.part_of(m)?;
+            let t = self.tensor(m.gpu?);
+            (p == 0 && t.rows == m.rows && t.cols == m.cols).then(|| (t.ptr, m.data.len().min(t.bytes())))
+        }
         pub fn slot_of(&self, data: &[u8]) -> Option<(u64, u64)> {
             let &p = self.ex.get(&(data.as_ptr() as usize))?;
             let (id, _, now, _) = self.exs[p];
@@ -2907,8 +2914,11 @@ pub(crate) mod dev {
             if xs.is_empty() { return None; }
             if xs.iter().any(|x| x.len() != m.cols) { return None; }
             let n = xs.len();
+            let detail = prof_on();
+            let t0 = std::time::Instant::now();
             let mut flat = Vec::with_capacity(n * m.cols);
             for x in xs { flat.extend_from_slice(x); }
+            let t_flat = t0.elapsed();
             let mut owned = vec![];
             let w = if i == STAGED {
                 let b = p.be.alloc(m.data.len()).ok()?;
@@ -2917,24 +2927,49 @@ pub(crate) mod dev {
                 &owned[0]
             } else { self.tensor(i) };
             // Reuse the scratch pair when the chunk fits; otherwise allocate a GEMM-sized pair for this call.
-            let y = if n * m.cols <= p.x.len() / 4 && n * m.rows <= p.y.len() / 4 {
+            let fits = n * m.cols <= p.x.len() / 4 && n * m.rows <= p.y.len() / 4;
+            let (owned_bufs, xaddr, yaddr, t_alloc, t_up) = if fits {
+                let tb = std::time::Instant::now();
                 p.be.put(&flat, &p.x, 0).ok()?;
-                if n <= 4 {
-                    p.be.gemvn(w, p.x.addr(), m.cols, p.y.addr(), m.rows, n).ok()?;
-                } else {
-                    p.be.gemm_dense(w, n, p.x.addr(), m.cols, p.y.addr(), m.rows, 0).ok()?;
-                }
+                if detail { let _ = p.be.sync(); }
+                ((None, None), p.x.addr(), p.y.addr(), std::time::Duration::ZERO, tb.elapsed())
+            } else {
+                let tb = std::time::Instant::now();
+                let xb = p.be.zeros::<f32>(n * m.cols).ok()?;
+                let yb = p.be.zeros::<f32>(n * m.rows).ok()?;
+                let t_alloc = tb.elapsed();
+                let tb = std::time::Instant::now();
+                p.be.put(&flat, &xb, 0).ok()?;
+                if detail { let _ = p.be.sync(); }
+                let (xa, ya) = (xb.addr(), yb.addr());
+                ((Some(xb), Some(yb)), xa, ya, t_alloc, tb.elapsed())
+            };
+            let tb = std::time::Instant::now();
+            if n <= 4 {
+                p.be.gemvn(w, xaddr, m.cols, yaddr, m.rows, n).ok()?;
+            } else {
+                p.be.gemm_dense(w, n, xaddr, m.cols, yaddr, m.rows, 0).ok()?;
+            }
+            let t_disp = tb.elapsed();
+            if detail { let _ = p.be.sync(); }
+            let t_gpu = tb.elapsed();
+            let tb = std::time::Instant::now();
+            let y = if fits {
                 trip();
                 read(&*p.be, &p.y, 0, n * m.rows)?
             } else {
-                let xb = p.be.zeros::<f32>(n * m.cols).ok()?;
-                let yb = p.be.zeros::<f32>(n * m.rows).ok()?;
-                p.be.put(&flat, &xb, 0).ok()?;
-                p.be.gemm_dense(w, n, xb.addr(), m.cols, yb.addr(), m.rows, 0).ok()?;
                 trip();
-                read(&*p.be, &yb, 0, n * m.rows)?
+                read(&*p.be, owned_bufs.1.as_ref().unwrap(), 0, n * m.rows)?
             };
+            let t_read = tb.elapsed();
+            if detail {
+                eprintln!("  rows_with {}x{} {} n={} fits={} alloc {:.1} MiB: flatten {:.1} alloc {:.1} upload {:.1} gemm_dispatch {:.1} gemm_gpu {:.1} readback {:.1} ms",
+                    m.rows, m.cols, m.ty.name(), n, fits, if fits { 0.0 } else { (4 * (n * m.cols + n * m.rows)) as f64 / 1048576.0 },
+                    t_flat.as_secs_f64() * 1e3, t_alloc.as_secs_f64() * 1e3, t_up.as_secs_f64() * 1e3, t_disp.as_secs_f64() * 1e3,
+                    t_gpu.as_secs_f64() * 1e3, t_read.as_secs_f64() * 1e3);
+            }
             drop(owned);
+            drop(owned_bufs);
             Some(y)
         }
         /// The routed experts of a chunk of tokens, all on the device. `x`: one row of activations a token. Expert i
@@ -3528,6 +3563,12 @@ pub(crate) mod dev {
             trip();
             Some((p.be.get(&g.conv, 0, conv_len).ok()?, p.be.get(&g.state, 0, state_len).ok()?))
         }
+        /// Put the states saved by a verify window's mid-pass snapshot back into `g`.
+        pub fn nemo_gdp_restore(&self, g: &NemoGdp, src: &Buf) -> Option<()> {
+            let be = &self.parts.first()?.be;
+            be.dtod(src, 0, &g.conv, 0, g.conv.len()).ok()?;
+            be.dtod(src, g.conv.len(), &g.state, 0, g.state.len()).ok()
+        }
         /// NemoChonk's MoE input of one token in one round trip: the router logits `gate` and the latent `lat` of `xr`, then the
         /// shared expert on `xc` (its up `up_sh`, the clamped squared ReLU, its down `down_sh`). Returns (logits, latent, shared
         /// down rows). None unless the four matrices are in VRAM on the first GPU.
@@ -3706,7 +3747,7 @@ pub(crate) mod dev {
                 // The scan's per-head records at the end of `g.work` (`nemo_gdp_new`'s caller leaves them room).
                 let rec = g.work.addr() + (g.work.len() / 4 - 16 * h) as u64 * 4;
                 if g.work.len() / 4 < offs[5] + h * dv + 16 * h { return None; }
-                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, 1, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, 0, h, dk, dv, r, 1, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             } else {
                 p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
                 p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
@@ -3790,7 +3831,7 @@ pub(crate) mod dev {
         /// `nemo_gdp_chunk` queued on device rows, without an upload or a readback: the block input is `nt` rows of `n_in`
         /// floats at `x`, the output `nt` rows of `o.rows` floats go to `y`. The intermediates live in `nemo_scratch`.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
+        pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, n_in: usize, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>, mid: Option<&Buf>) -> Option<()> {
             let p = self.parts.first()?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -3806,12 +3847,33 @@ pub(crate) mod dev {
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
             let [qkv, mixed, al, be, gt, rd, rec] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
-            for (i, (yo, st)) in outs.iter().enumerate() {
-                if nt <= 4 { p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt).ok()?; } else { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0).ok()?; }
+            if nt <= 4 {
+                // The six projections read the same block input and write disjoint buffers: one batch, no barriers.
+                let r = p.be.batch(&mut || -> anyhow::Result<()> {
+                    for (i, (yo, st)) in outs.iter().enumerate() { p.be.gemvn(&ts[i], x, n_in, *yo, *st, nt)?; }
+                    Ok(())
+                });
+                r.ok()?;
+            } else {
+                for (i, (yo, st)) in outs.iter().enumerate() { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0).ok()?; }
             }
-            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
-            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if let Some(mid) = mid {
+                // conv_chunk and the old-state copy both read the old conv state; the two state updates write disjoint
+                // state buffers: two batches instead of four barriers.
+                p.be.batch(&mut || -> anyhow::Result<()> {
+                    p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
+                    p.be.dtod(&g.conv, 0, mid, 0, g.conv.len())
+                }).ok()?;
+                p.be.batch(&mut || -> anyhow::Result<()> {
+                    p.be.nemo_conv_state(qkv, mid.addr(), ch, 1)?;
+                    p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt)
+                }).ok()?;
+            } else {
+                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+            }
+            let mid_state = mid.map_or(0, |b| b.addr() + g.conv.len() as u64);
+            p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, mid_state, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt).ok()?; } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0).ok()?; }
             // All seven matrices are resident: `owned` holds no staged copy the launches would read.
             drop(owned);
@@ -4191,6 +4253,14 @@ pub(crate) mod dev {
             *f = to;
             Some(b.addr())
         }
+        /// Bring the rows before `to` that the card lacks up from the host's copies (`kv_rows_f16`'s K and V, the indexer
+        /// keys under `ikey`), into buffers that have the room.
+        #[allow(clippy::too_many_arguments)]
+        pub fn rows_catch_up(&mut self, ikey: usize, kvkey: usize, to: usize, k: &[f32], v: &[f32], ik: &[f32], hd: usize, id: usize) -> Option<()> {
+            self.rows_up(ikey, to, to, to, ik, id, false)?;
+            self.rows_up(kvkey, to, to, to, k, hd, true)?;
+            self.rows_up(v_key(kvkey), to, to, to, v, hd, true).map(|_| ())
+        }
         /// Forget the rows kept on the card under `keys` (`rows_on`, `kv_rows_f16`) and free their VRAM: their owner was
         /// reset or dropped.
         pub fn forget_rows(&mut self, keys: &[usize]) {
@@ -4207,6 +4277,10 @@ pub(crate) mod dev {
         }
         /// The rows that are up under `key` (`rows_on`, `kv_rows_f16`, `idx_attn_card`); 0 without a buffer.
         pub fn rows_held(&self, key: usize) -> usize { self.kv.get(&key).map_or(0, |x| x.1) }
+        /// Mark `rows` rows of the caches under `kvkey`/`ikey` (`idx_attn_card`) written.
+        pub fn kv_rows_set(&mut self, ikey: usize, kvkey: usize, rows: usize) {
+            for k in [ikey, kvkey, v_key(kvkey)] { if let Some(x) = self.kv.get_mut(&k) { x.1 = rows; } }
+        }
         /// Rows `from..to` of NemoChonk's caches on the card, read back as f32: the K and V rows of `hd` under `kvkey`
         /// (f16, as `kv_rows_f16`), the indexer keys of `id` under `ikey`. One trip. None unless both hold them.
         pub fn kv_rows_back(&self, ikey: usize, kvkey: usize, from: usize, to: usize, hd: usize, id: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
@@ -4354,6 +4428,21 @@ pub(crate) mod dev {
         pub fn idx_attn_rows_dev(&mut self, ikey: usize, kvkey: usize, p0: usize, ik: &[f32], k: &[f32], v: &[f32], q: u64, out: u64, iq: &[f32], w: &[f32], nh: usize, hd: usize, ih: usize, id: usize, top: usize) -> Option<()> {
             if ih == 0 || out == 0 { return None; }
             self.idx_attn(ikey, kvkey, p0, Keys::Host { ik, k, v, iq, w }, Rows::Dev { addr: q, nt: w.len() / ih }, out, nh, hd, ih, id, top).map(|_| ())
+        }
+        /// Put one row's K, V and indexer key (`k_at`, `v_at`, `ik_at`) into the card's caches under `ikey`/`kvkey`
+        /// at row `p`, and into `host` (`[k, v, idx]` f32 pointers) when given.
+        /// A draft block's `kv_only` row, without a query or attention. None when the card lacks earlier rows (they
+        /// would have to come from the host) or a buffer fails.
+        #[allow(clippy::too_many_arguments)]
+        pub fn card_kv_row(&mut self, ikey: usize, kvkey: usize, p: usize, k_at: u64, v_at: u64, ik_at: u64, nw: u64, nb: u64,
+                           host: Option<[u64; 3]>, hd: usize, id: usize, eps: f32) -> Option<()> {
+            let vkey = v_key(kvkey);
+            for (key, per) in [(ikey, 4 * id), (kvkey, 2 * hd), (vkey, 2 * hd)] { if self.rows_room(0, key, p, p + 1, per)? < p { return None; } }
+            self.kv_rows_set(ikey, kvkey, p + 1);
+            let at = |key: usize, per: usize| Some(self.rows_addr(key)? + (p * per) as u64);
+            let be = &*self.parts.first()?.be;
+            be.nemo_kv_rows(k_at, v_at, ik_at, nw, nb, at(kvkey, 2 * hd)?, at(vkey, 2 * hd)?, at(ikey, 4 * id)?,
+                0, 0, host.unwrap_or([0, 0, 0]), 1, hd, id, 0, eps, 1.0).ok()
         }
 
         /// `idx_attn_rows_dev` with the chunk's rows still where its projections left them (`src`, see `KvSrc`): they
@@ -4750,6 +4839,11 @@ pub static BY_COL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomi
 /// Calls of the decode experts' address-table kernel (`nemo_experts_1_f8`), for tests and `STRATA_DS_PROF`.
 pub static EXPERT_GEMV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `STRATA_DS_PROF=2`: the decode's stages are timed apart, each with a wait after its kernels.
+pub fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_DS_PROF").is_some_and(|v| v == "2"))
+}
 fn trip() { TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 pub static EX_LOOKUPS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 pub fn gpu_bytes() -> usize { dev::get().map_or(0, |d| d.lock().unwrap().bytes()) }

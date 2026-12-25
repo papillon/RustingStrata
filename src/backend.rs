@@ -484,6 +484,8 @@ pub trait Backend: Send {
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
+    /// Touch `bytes` at device address `addr` (16-byte aligned) to pull them into the card's cache.
+    fn prefetch(&self, _addr: u64, _bytes: usize, _sink: u64) -> anyhow::Result<()> { Ok(()) }
     /// Two `gemvn` of the same float-x type and columns on one x in one launch (`Ok(true)`), else nothing (`Ok(false)`).
     #[allow(clippy::too_many_arguments)]
     fn gemv_f2(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _x_stride: usize, _ya: u64, _yb: u64, _ya_stride: usize, _yb_stride: usize, _nt: usize) -> anyhow::Result<bool> {
@@ -619,9 +621,10 @@ pub trait Backend: Send {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
     /// `nemo_gdp_scan` with each token's decay, betas and inner products of the keys and the query computed ahead of the
-    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`.
+    /// serial steps, into `rec` [nt][h][16] (scratch). Rounds differently from `nemo_gdp_scan`. `mid` (0: none): the state
+    /// after the first token goes there, for a rejected verify window that keeps only its first row.
     #[allow(clippy::too_many_arguments)]
-    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64,
+    fn nemo_gdp_ring(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _rec: u64, _mid: u64,
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_ring not implemented", self.name())
     }

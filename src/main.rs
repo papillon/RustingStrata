@@ -923,6 +923,7 @@ impl Engine {
         // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
         // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
         let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
+        if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
         let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
@@ -4560,7 +4561,13 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_cascade, rusting_strata::cascade::Cascade);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
+bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel, |m: &mut rusting_strata::nemochonk::forward::NemoModel, logits: Vec<f32>, eos: &[u32], tg: usize| {
+    let mut k = 0;
+    m.drafts = (0, 0);
+    rusting_strata::nemochonk::chat::greedy_run(m, logits, eos, tg, |_| { k += 1; true })?;
+    if m.drafts.0 > 0 { say!("MTP drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64); }
+    anyhow::Ok(k)
+}, std::env::var_os("STRATA_NEMO_MTP").is_some() as usize);
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;
     m.drafts = (0, 0);
