@@ -14,7 +14,7 @@ log-probability of the right code along the greedy path and the margin over the 
 the first run of the results page: its shorter instruction, max_tokens 24, no probabilities.
 
 A run named with a trailing "b" (f16b) is a second run of that format, for run-to-run noise. The server's flags
-follow run-qwen4-vulkan.sh. The measured runs set STRATA_EXPERT_MB=6500: before commit d236178 the adaptive experts
+are in this script. The measured runs set STRATA_EXPERT_MB=6500: at that time the adaptive experts
 filled VRAM down to --vram-margin and a long request ran out of memory. Nothing the model writes is executed.
 """
 import argparse
