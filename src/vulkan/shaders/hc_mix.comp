@@ -5,11 +5,12 @@ layout(local_size_x = 256) in;
 // - qwen4exp (hc < 256): out[t][i] = sum_{c < hc} xn[t][c n + i] * sigmoid(g[t][c n + i]) / hc.
 // - sensenova_loop mHC (hc & 0x100 != 0): streams = hc & 0xFF, out_dim = (hc >> 16) & 0xFF,
 //   g[0..out_dim] = bias, g[32 + t*out_dim..] = logits[t]; out[t][i] = sum_{c < streams} sigmoid(bias[c] + logits[t][c]) * xn[t][c n + i].
-layout(push_constant) uniform P { F32 xn; F32 g; F32 out_; uint n; uint hc; } p;
+// With q not null (hc_mix_q, qwen4exp only), out is then quantized into q as quant_xq quantizes it (nt rows of n).
+layout(push_constant) uniform P { F32 xn; F32 g; F32 out_; uint n; uint hc; U32 q; } p;
 void main() {
     uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    if (i >= p.n) return;
     if ((p.hc & 0x100u) != 0u) {
+        if (i >= p.n) return;
         uint streams = p.hc & 0xFFu;
         uint out_dim = (p.hc >> 16) & 0xFFu;
         uint b = t * streams * p.n + i;
@@ -21,8 +22,17 @@ void main() {
         p.out_.v[t * p.n + i] = s;
         return;
     }
-    uint b = t * p.hc * p.n + i;
-    float s = 0.0;
-    for (uint c = 0; c < p.hc; c++) s += fdiv(p.xn.v[b + c * p.n] * sigmoid(p.g.v[b + c * p.n]), float(p.hc));
-    p.out_.v[t * p.n + i] = s;
+    if (i < p.n) {
+        uint b = t * p.hc * p.n + i;
+        float s = 0.0;
+        for (uint c = 0; c < p.hc; c++) s += fdiv(p.xn.v[b + c * p.n] * sigmoid(p.g.v[b + c * p.n]), float(p.hc));
+        p.out_.v[t * p.n + i] = s;
+    }
+    if (uint64_t(p.q) == 0) return;
+    // quant_xq's code on this workgroup's 256 values (its first 32 invocations), read back from out.
+    memoryBarrierBuffer();
+    barrier();
+    uint c = gl_WorkGroupID.x * 256;
+    quant_x(p.out_, t * p.n + c, min(256, p.n - c), F32(0ul), 0.0, F32(0ul), p.q, (t * p.n + c) / 4,
+            F32(uint64_t(p.q) + gl_NumWorkGroups.y * p.n), (t * p.n + c) / 32, F32(0ul), 0);
 }
