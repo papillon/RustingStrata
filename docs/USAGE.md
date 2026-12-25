@@ -390,7 +390,7 @@ flags work with the Qwen-family models only.
   the load and keeps no host copy. With `--vram-margin` set, the arena leaves the margin plus the scratch made after it
   free (QSA buffers, the int8 activation rows of the largest chunk), on every backend. A dense model, a LoRA, `--parallel` above 1, a multi-stream model,
   `STRATA_MAP_EXPERTS`, `STRATA_KV_GROW_MOE` other than `0`, and a load with no RAM for that host buffer keep a fixed
-  4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools).
+  4096-token chunk and say so, and an explicit `STRATA_EXPERT_MB` slot budget is not used (the arena sizes the pools). On Vulkan this arena is one buffer, which passes the 4 GiB a driver reports as its largest buffer and allocation (`maxBufferSize`, `maxMemoryAllocationSize`) for most models: that is outside the specification and works on RADV.
 - `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
   have one and which need `--mtp-model`.
 - Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
