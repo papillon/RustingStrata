@@ -821,7 +821,7 @@ pub(crate) mod dev {
         // A first prompt: every range up to its last row, rounded up to the driver's granule; the host's do not count.
         assert_eq!(d.rows_growth(&rows(20000)), (20000 * 1024usize).next_multiple_of(step) + (20000 * 512usize).next_multiple_of(step));
         // A follow-up turn: what has memory is in the heap's usage.
-        assert!(d.rows_ensure(&rows(20000), 1 << 20, 0).unwrap());
+        assert!(d.rows_ensure(&rows(20000), 1 << 20, 0, &mut |_| panic!("nothing to settle")).unwrap());
         assert_eq!(d.rows_growth(&rows(20000)), 0);
         // The narrower rows still fit in their last step.
         assert_eq!(d.rows_growth(&rows(20000 + step / 1024)), step);
@@ -1456,9 +1456,9 @@ pub(crate) mod dev {
         assert!(!d.expert_fits(0, unit), "the card is full");
         // Rows of 256 MiB fit beside the experts; twice as many take four portions of theirs.
         let (per, ctx) = (1usize << 20, 1024usize);
-        assert!(d.rows_ensure(&[(7, per, false, 256)], ctx, 0).unwrap());
+        assert!(d.rows_ensure(&[(7, per, false, 256)], ctx, 0, &mut |_| Some(())).unwrap());
         assert_eq!((d.room_left(), d.exs.len()), (0, n));
-        assert!(d.rows_ensure(&[(7, per, false, 512)], ctx, 0).unwrap());
+        assert!(d.rows_ensure(&[(7, per, false, 512)], ctx, 0, &mut |_| Some(())).unwrap());
         assert_eq!((d.room_left(), d.exs.len(), bound()), (0, n - 16, (n - 16) * unit));
         // The session ends, its rows go, and the arena is as large as before.
         d.forget_rows(&[7]);
@@ -1467,14 +1467,14 @@ pub(crate) mod dev {
         assert!(d.expert_fits(0, unit));
         // A prompt chunk's buffers: none leaves for them where the placement is settled, else four experts do, once.
         let need = 300 << 20;
-        assert!(!d.chunk_ensure(need, true));
+        assert!(!d.chunk_ensure(need, true, &mut |_| panic!("nothing to settle")));
         assert_eq!((d.exs.len(), bound()), (n - 16, n * unit));
-        assert!(d.chunk_ensure(need, false));
+        assert!(d.chunk_ensure(need, false, &mut |_| Some(())));
         assert_eq!(d.exs.len(), n - 20);
         let held = big_alloc(&*d.parts[0].be, need).unwrap();
         d.tier_grow();
         assert_eq!(bound(), (n - 20) * unit, "the buffers stay, and the arena does not take their room");
-        assert!([0, 4 << 20].iter().all(|&n| d.chunk_ensure(n, false)));
+        assert!([0, 4 << 20].iter().all(|&n| d.chunk_ensure(n, false, &mut |_| panic!("nothing to settle"))));
         assert_eq!(d.exs.len(), n - 20);
         // With them gone the arena grows back, and not while a prompt borrows.
         drop(held);
@@ -1504,7 +1504,7 @@ pub(crate) mod dev {
         // What the arena's steps do without one: nothing, and the buffers grow where they are used.
         assert_eq!((d.compact(), d.tier_give_back(usize::MAX), d.tier_free(), d.tier_portion()), (0, 0, 0, 0));
         let rows = [(7, 1024, false, 100)];
-        assert!(!d.rows_ensure(&rows, 8192, unit).unwrap());
+        assert!(!d.rows_ensure(&rows, 8192, unit, &mut |_| panic!("nothing to settle")).unwrap());
         assert!(d.rows_short(&rows) && d.rows_renew(&rows).is_some());
         assert_eq!((d.rows_cap(7, 1024), d.rows_room(0, 7, 0, 100, 1024)), (4096, Some(0)));
     }
@@ -1559,36 +1559,36 @@ pub(crate) mod dev {
         let (unit, portion) = (1usize << 20, 3usize << 19);
         let data: Vec<Vec<u8>> = (1..=8u8).map(|i| vec![i; unit]).collect();
         let (mut d, mem) = portions_dev(portion, 0, &data);
-        d.now = 1000;
-        for i in [1usize, 4, 6] { let at = d.ex[&(data[i].as_ptr() as usize)]; d.now += 1; d.exs[at].2 = d.now; }
-        let (key, per, ctx) = (7usize, 1024usize, 8192usize);
+        d.note_device_picks(&[1, 4, 6].map(|i: usize| data[i].as_ptr() as usize), 1);
+        let (key, per, ctx, mut settled) = (7usize, 1024usize, 8192usize, 0);
         let step = d.parts[0].be.bind_granule();
         let rows = |n: usize| [(key, per, false, n)];
-        let budget = d.parts[0].budget;
+        let (budget, gen0) = (d.parts[0].budget, d.res_gen);
         // The first row takes one step, for which one portion, the short one, and one expert leave the full card.
-        assert!(d.rows_ensure(&rows(100), ctx, 0).unwrap());
+        assert!(d.rows_ensure(&rows(100), ctx, 0, &mut |_| { settled += 1; Some(()) }).unwrap());
         let at = d.rows_addr(key).unwrap();
         d.kv.get_mut(&key).unwrap().1 = 100;
-        assert_eq!((d.rows_cap(key, per) * per, d.parts[0].budget, in_tier(at)), (step, budget, false));
+        assert_eq!((settled, d.rows_cap(key, per) * per, d.parts[0].budget, in_tier(at)), (1, step, budget, false));
         assert_eq!(resident_checked(&d, &mem, &data, &[&d.kv[&key].0]), [1, 2, 3, 4, 5, 6, 7]);
+        assert_ne!(d.res_gen, gen0);
         // Inside a token nothing is bound: a row past the memory is refused, the rows stay.
         assert_eq!(d.rows_room(0, key, 100, 300, per), None);
         // 4 MiB in one piece: the rows stay where they are, and the experts looked up last are the last to leave.
-        assert!(d.rows_ensure(&rows(4096), ctx, 0).unwrap());
-        assert_eq!((d.rows_addr(key), d.rows_cap(key, per), d.rows_held(key)), (Some(at), 4096, 100));
+        assert!(d.rows_ensure(&rows(4096), ctx, 0, &mut |_| { settled += 1; Some(()) }).unwrap());
+        assert_eq!((settled, d.rows_addr(key), d.rows_cap(key, per), d.rows_held(key)), (2, Some(at), 4096, 100));
         assert_eq!(resident_checked(&d, &mem, &data, &[&d.kv[&key].0]), [1, 4, 6]);
-        d.rows_ensure(&rows(4096), ctx, 0).unwrap();
+        d.rows_ensure(&rows(4096), ctx, 0, &mut |_| panic!("nothing to settle")).unwrap();
         // While a prompt borrows, nothing leaves.
         d.lending = true;
-        assert!(d.rows_ensure(&rows(8192), ctx, 0).is_err());
+        assert!(d.rows_ensure(&rows(8192), ctx, 0, &mut |_| panic!("no settling while a prompt borrows")).is_err());
         assert_eq!(d.ex.len(), 3);
         d.lending = false;
         // The attention's scratch is secured the same way.
-        d.rows_ensure(&rows(4096), ctx, unit).unwrap();
+        d.rows_ensure(&rows(4096), ctx, unit, &mut |_| Some(())).unwrap();
         let scr = d.parts[0].scr.lock().unwrap().clone();
         assert_eq!((scr.len(), in_tier(scr.addr())), (unit, false));
         resident_checked(&d, &mem, &data, &[&d.kv[&key].0, &scr]);
-        assert!(d.rows_ensure(&rows(ctx + 1), ctx, 0).unwrap_err().to_string().contains("is full"));
+        assert!(d.rows_ensure(&rows(ctx + 1), ctx, 0, &mut |_| Some(())).unwrap_err().to_string().contains("is full"));
         drop((d, scr));
         tier_set(None);
     }
@@ -1599,11 +1599,11 @@ pub(crate) mod dev {
         let (mut d, _mem) = portions_dev(portion, DECODE_ROOM + unit, &data);
         let (per, ctx) = (1024usize, 1usize << 20);
         let step = d.parts[0].be.bind_granule();
-        assert!(d.rows_ensure(&[(7, per, false, 100)], ctx, 0).unwrap());
+        assert!(d.rows_ensure(&[(7, per, false, 100)], ctx, 0, &mut |_| Some(())).unwrap());
         d.kv.get_mut(&7).unwrap().1 = 100;
         let (at, budget, room) = (d.rows_addr(7), d.parts[0].budget, d.room_left());
         // More than the card has with the whole cache gone: the error says what is missing and what to lower.
-        let e = d.rows_ensure(&[(7, per, false, 200_000), (8, per, false, 200_000)], ctx, unit).unwrap_err();
+        let e = d.rows_ensure(&[(7, per, false, 200_000), (8, per, false, 200_000)], ctx, unit, &mut |_| Some(())).unwrap_err();
         let fits = e.downcast_ref::<NoRoom>().unwrap().fits;
         let e = e.to_string();
         assert!(e.contains("200000 tokens") && e.contains("MiB more") && e.contains("264 MiB are free") && e.contains("smaller --ctx"), "{e}");
@@ -1613,12 +1613,12 @@ pub(crate) mod dev {
         // The error's limit is exact: one token more fails with the same limit, that many run.
         assert!(fits * per % step == 0 && fits > 100, "{fits}");
         let both = |n: usize| [(7, per, false, n), (8, per, false, n)];
-        let e = d.rows_ensure(&both(fits + 1), ctx, unit).unwrap_err();
+        let e = d.rows_ensure(&both(fits + 1), ctx, unit, &mut |_| Some(())).unwrap_err();
         assert_eq!(e.downcast_ref::<NoRoom>().unwrap().fits, fits);
         // The next context that fits runs.
-        assert!(d.rows_ensure(&[(7, per, false, 2000), (8, per, false, 2000)], ctx, 0).unwrap());
+        assert!(d.rows_ensure(&[(7, per, false, 2000), (8, per, false, 2000)], ctx, 0, &mut |_| Some(())).unwrap());
         assert_eq!((d.rows_addr(7), d.rows_held(7)), (at, 100));
-        assert!(d.rows_ensure(&both(fits), ctx, unit).unwrap());
+        assert!(d.rows_ensure(&both(fits), ctx, unit, &mut |_| Some(())).unwrap());
         drop(d);
         tier_set(None);
     }
@@ -2125,10 +2125,10 @@ pub(crate) mod dev {
         /// Room in the full expert cache's card for `need` bytes of a prompt chunk's buffers (`chunk_need`) beside a decode
         /// step's, as `rows_ensure` makes it for rows; none is asked for where the buffers are there. With `keep` no expert
         /// leaves for it, only free portions of the arena.
-        pub fn chunk_ensure(&mut self, need: usize, keep: bool) -> bool {
+        pub fn chunk_ensure(&mut self, need: usize, keep: bool, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> bool {
             let all = need + DECODE_ROOM;
             if tier().is_none() || keep && self.room_left() + self.tier_free() < all + self.tier_portion() { return need <= self.room_for(need); }
-            need == 0 || self.make_room(all, &[], all).is_ok()
+            need == 0 || self.make_room(all, &[], all, settle).is_ok()
         }
         /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
         /// needs for `keys` keys and, for `experts` = (up matrix, down matrix, experts, picks a token), what the routed
@@ -4049,12 +4049,12 @@ pub(crate) mod dev {
         /// Memory for `rows` and `scr` bytes of the part's scratch, before a prompt chunk or a decode step uses them,
         /// after Basalt's `ensure_positions`: each has an address range as long as the context of `ctx` tokens, and what
         /// is missing before its last row is bound in one piece, rounded up to the driver's granule
-        /// (`Backend::bind_granule`), so nothing held moves. Where the card lacks the room, the least used experts
-        /// leave the cache: as many as it takes, then all it can spare.
+        /// (`Backend::bind_granule`), so nothing held moves. Where the card lacks the room, the planned copies are
+        /// settled (`settle`) and the least used experts leave the cache: as many as it takes, then all it can spare.
         /// While a prompt borrows the cache none leaves, its plan holds their addresses. An error when the room is not
         /// there (the driver itself would report none): nothing stays bound that was not before, and the cache takes
         /// its room back. Ok(false), and nothing done, on a device without memory in portions.
-        pub fn rows_ensure(&mut self, rows: &[RowsAt], ctx: usize, scr: usize) -> anyhow::Result<bool> {
+        pub fn rows_ensure(&mut self, rows: &[RowsAt], ctx: usize, scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<bool> {
             if self.parts.is_empty() { return Ok(false); }
             for &(key, per, host, _) in rows {
                 if self.ranges.contains_key(&key) { continue; }
@@ -4068,7 +4068,7 @@ pub(crate) mod dev {
             let scr = if self.parts[0].scr.lock().unwrap().len() < scr { scr } else { 0 };
             let (need, budget) = (self.rows_growth(rows) + scr, self.parts[0].budget);
             let done = (|| {
-                if need > 0 { self.make_room(need, rows, scr)?; }
+                if need > 0 { self.make_room(need, rows, scr, settle)?; }
                 for r in rows { self.ranges[&r.0].bind_to(r.3 * r.1)?; }
                 if scr > 0 {
                     // The calls that use the scratch read their results back before they return: it is idle here.
@@ -4091,10 +4091,11 @@ pub(crate) mod dev {
         }
         /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch or of a prompt chunk's buffers take
         /// (`rows_ensure`, `chunk_ensure`).
-        fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
+        fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize, settle: &mut dyn FnMut(&mut Dev) -> Option<()>) -> anyhow::Result<()> {
             let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
             let (mut room, had) = (self.room_for(need), self.exs.len());
             if room < need && !self.lending {
+                settle(self).ok_or_else(|| anyhow::anyhow!("the planned expert copies did not settle"))?;
                 for all in [false, true] {
                     let want = if all { usize::MAX } else { need - room };
                     if let Some(t) = tier() {

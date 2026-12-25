@@ -103,6 +103,8 @@ pub struct NemoModel<'a> {
     on_device: bool,
     /// The streams, norms and caches of the all-device decode (`dev.rs`); None when an attention layer or the head is not in VRAM.
     ndev: Option<super::dev::NemoDev>,
+    /// The device route of a decode token (`STRATA_NEMO_DEVROUTE`): expert tables, layer mailboxes and the CPU worker.
+    route: Option<super::route::DevRoute>,
     /// The rows of the on-card prompt chunk (`forward_chunk_dev`), allocated by the first chunk that runs there.
     cdev: Option<super::dev::ChunkDev>,
     /// Host-mapped memory where an on-card chunk's attention layers leave their rounded K, V and indexer-key rows
@@ -206,6 +208,8 @@ impl Chunk {
 /// `Chunk::reserved` of the chunk asked for (`deepseek::mat::reserve_vulkan_for`).
 pub(crate) fn reserved_chunk(lends: bool, ctx: usize) -> usize { chunk_asked().reserved(lends, ctx) }
 
+/// A combine on the card gave up waiting for the CPU's experts (`nemo_moe_combine.comp`): the step's results are not its own.
+const NO_ANSWER: &str = "nemochonk: the CPU expert worker did not answer the card in time, the token did not finish";
 /// The models opened so far (`NemoModel::id`).
 static MODELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The prompt-chunk stages that fell back to the CPU, each said once (`cpu_fallback`).
@@ -426,6 +430,20 @@ static ROUTE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Time a decode token waits for the router logits and latent readback (`STRATA_NEMO_EARLYMOE`).
 static EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Host time of the device route's between-token admission (`STRATA_NEMO_DEVROUTE`), its worker's busy time, and the
+/// MoE layers it ran (tests).
+static ADMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WORKER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEVROUTE_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// CPU picks and all picks the device route's admission saw (tests).
+static DEVROUTE_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEVROUTE_ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// MoE layers of decode tokens that ran the device route so far (tests).
+pub fn devroute_layers() -> u64 { DEVROUTE_LAYERS.load(std::sync::atomic::Ordering::Relaxed) }
+/// (CPU picks, all picks) of the device route so far (tests).
+pub fn devroute_picks() -> (u64, u64) {
+    (DEVROUTE_CPU.load(std::sync::atomic::Ordering::Relaxed), DEVROUTE_ALL.load(std::sync::atomic::Ordering::Relaxed))
+}
 static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
@@ -547,6 +565,7 @@ fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f1
 /// The model's rows on the card go with it.
 impl Drop for NemoModel<'_> {
     fn drop(&mut self) {
+        self.flush_route();
         crate::deepseek::mat::forget_rows(&self.card_keys());
         let lend = self.lend.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         if lend.is_some() && let Some(d) = crate::deepseek::mat::dev::opened() {
@@ -710,6 +729,7 @@ impl<'a> NemoModel<'a> {
             gdev: vec![],
             on_device: false,
             ndev: None,
+            route: None,
             cdev: None,
             kvh: None,
             chunk_stays: false,
@@ -737,6 +757,7 @@ impl<'a> NemoModel<'a> {
     pub fn arena_tensors(&self) -> usize { self._homes.len() }
 
     pub fn reset(&mut self) {
+        self.flush_route();
         for r in &mut self.rec { r.conv.fill(0.0); r.state.fill(0.0); }
         self.on_device = false;
         self.kv_dev = false;
@@ -841,20 +862,24 @@ impl<'a> NemoModel<'a> {
         use crate::deepseek::mat::dev::{self, Dev};
         let rows = if n > 0 { self.trunk_rows(n) } else { vec![] };
         let Some(dv) = dev::get().filter(|_| !rows.is_empty()) else { return Ok(()) };
-        let cfg = &self.cfg;
-        let (ctx, scr) = (cfg.n_ctx, if nt > 0 { Dev::attn_scratch(nt, cfg.n_ctx.max(n), cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_top_k) } else { 0 });
-        let ensure = || dv.lock().unwrap().rows_ensure(&rows, ctx, scr);
-        let mut done = ensure();
+        let cfg = self.cfg.clone();
+        let scr = if nt > 0 { Dev::attn_scratch(nt, cfg.n_ctx.max(n), cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_top_k) } else { 0 };
+        let ensure = |m: &mut Self| {
+            let mut rt = m.route.as_mut();
+            dv.lock().unwrap().rows_ensure(&rows, cfg.n_ctx, scr, &mut |d| rt.as_mut().map_or(Some(()), |r| r.flush_pending(d)))
+        };
+        let mut done = ensure(self);
         if done.is_err() && (nt == 0 || self.chunk_stays || self.lend.lock().unwrap().is_some()) {
             let stays = self.chunk_stays;
             self.lend_end();
             // The chunk buffers and scratch of this prompt, or of one before it, make room for the rows too: a chunk they
             // no longer fit beside runs on the host path.
             if nt == 0 || stays { self.drop_chunk(); }
-            done = ensure();
+            done = ensure(self);
         }
         if done? || nt == 0 || !dv.lock().unwrap().rows_short(&rows) { return Ok(()); }
         self.kv_to_host();
+        self.flush_route();
         dv.lock().unwrap().rows_renew(&rows).with_context(|| format!("the card has no room for a context of {n} tokens; use a smaller --ctx"))
     }
 
@@ -916,7 +941,8 @@ impl<'a> NemoModel<'a> {
         let mut d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let (rows, floats, scr) = self.chunk_sizes(&d, nt, p0, true);
         let (need, held) = (d.chunk_need(rows, floats, scr), self.held);
-        d.chunk_ensure(need, held)
+        let mut rt = self.route.as_mut();
+        d.chunk_ensure(need, held, &mut |d| rt.as_mut().map_or(Some(()), |r| r.flush_pending(d)))
     }
 
     /// What `Dev::chunk_need` counts for a chunk of `nt` tokens at `p0`: the bytes of its rows and missing slots, the floats of
@@ -1253,6 +1279,7 @@ impl<'a> NemoModel<'a> {
     /// the rest of the prompt where the card has no room for it (`fit_chunk`).
     /// An error when the card has no room for the rows of a chunk: the model holds the chunks before it (`toks`).
     pub fn prefill(&mut self, toks: &[u32]) -> Result<Vec<f32>> {
+        self.flush_route();
         let card = card_prompt() && !self.dumping() && !self.force_host;
         let asked = chunk_asked();
         let (mut limit, min) = if self.dumping() && !matches!(asked, Chunk::Fixed(_)) { (usize::MAX, usize::MAX) } else { asked.sizes(card) };
@@ -1283,6 +1310,13 @@ impl<'a> NemoModel<'a> {
         Ok(vec![])
     }
 
+    /// Settle a pending device-route admission before a path that uses the expert cache outside the device route.
+    fn flush_route(&mut self) {
+        if self.route.is_none() { return; }
+        let Some(dv) = crate::deepseek::mat::dev::get() else { return };
+        let mut d = dv.lock().unwrap();
+        self.route.as_mut().unwrap().flush_pending(&mut d).expect("nemochonk: settle pending expert admission");
+    }
     /// Whether decode moves the experts it misses into VRAM: not with `--fixed-experts` or `STRATA_NEMO_NOADMIT`.
     fn admits(&self) -> bool { !self.fixed && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() }
 
@@ -1291,6 +1325,7 @@ impl<'a> NemoModel<'a> {
     /// request, for `STRATA_WARMUP=0`. Does nothing without the flag.
     pub fn hold_experts(&mut self) {
         if !self.fixed || self.held { return; }
+        self.flush_route();
         // A prompt on the card may still hold the slots.
         self.lend_end();
         // The device copies of the recurrent layers come first, as in a prompt: the experts get what is left.
@@ -1399,6 +1434,8 @@ impl<'a> NemoModel<'a> {
             if p0 < self.dev_ctx() { self.kv_to_device(p0); } else if self.kv_dev { self.kv_to_host(); }
             return Ok(self.forward_dev(toks[0], want, p0, t0));
         }
+        // Any path other than the device route must see a settled expert cache.
+        self.flush_route();
         // A prompt chunk with every dense matrix in VRAM: the streams and activations stay on the card.
         if gpu_chunk && self.ndev.is_some() && nt >= gpu_moe_min() && card_prompt() {
             self.chunk_ready(nt, p0)?;
@@ -2041,10 +2078,74 @@ impl<'a> NemoModel<'a> {
         // `STRATA_NEMO_MARK_READ=1`: the router logits and latent come back through host-visible memory after a
         // submit mark, so the mixer is queued and kicked before the host waits for them.
         let mark_sw = std::env::var_os("STRATA_NEMO_MARK_READ").is_some() && nd.moe_hm.is_some();
+        // `STRATA_NEMO_DEVROUTE=1`: the router and the experts' choice stay on the card, a mailbox hands the CPU
+        // experts to a worker thread, and the token is one submission (A/B against the early path).
+        let devroute_want = std::env::var_os("STRATA_NEMO_DEVROUTE").is_some() && std::env::var_os("STRATA_NEMO_NOTAIL_DEV").is_none()
+            && !self.dumping() && self.chk.is_empty() && self.chk_mid.is_empty() && cfg.weights_norm
+            && crate::deepseek::mat::dev_info().is_some_and(|d| d.0 == "vulkan")
+            && (0..cfg.n_layer).all(|il| match &self.layers[il].ffn {
+                Some((_, _, Ffn::Moe { .. })) => self.moe_early_ok(nd, il) && nd.layers[il].ffn.as_ref().is_some_and(|f| f.bias.is_some()),
+                _ => true,
+            });
+        if !devroute_want && self.route.is_some() {
+            let mut d = lock();
+            self.route.as_mut().unwrap().flush_pending(&mut d).expect("nemochonk: settle pending expert admission");
+        }
+        let mut dev_seq: Option<u32> = None;
+        if devroute_want {
+            if self.route.is_none() {
+                let mut moe: Vec<(usize, Mat, Mat)> = vec![];
+                for il in 0..cfg.n_layer {
+                    if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layers[il].ffn { moe.push((il, *up_exps, *down_exps)); }
+                }
+                let d = lock();
+                if d.parts.first().is_some_and(|p| p.be.nemo_dev_route_ok()) {
+                    self.route = super::route::DevRoute::new(cfg, &moe, &d);
+                }
+            }
+            if let Some(rt) = self.route.as_mut() {
+                let d = lock();
+                if rt.sync_tables(&d).is_some() {
+                    dev_seq = Some(rt.begin_step(&d));
+                    for m in 0..rt.moe_len() { rt.set_rows(m, 1); }
+                }
+            }
+        }
         enum FfnIn { Host((Vec<f32>, Option<Vec<f32>>)), Moe((Vec<f32>, Vec<f32>, Vec<f32>)), Done }
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
             let l = &self.layers[il];
+            if let Some(seq) = dev_seq && moe_dev && self.moe_early_ok(nd, il) {
+                let Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, .. })) = &l.ffn else { unreachable!() };
+                let Some(rt) = self.route.as_ref() else { unreachable!() };
+                let m = rt.layer_of(il).expect("nemochonk: MoE layer of the device route");
+                let mut d = lock();
+                nd.route_read(&d, il, cfg.eps).expect("nemochonk: router input");
+                let xr = nd.fin.addr() + 4 * cfg.n_embd as u64;
+                rt.route_gemvs_rows(&d, gate_inp, lat_down, xr, 1).expect("nemochonk: router logits and latent on the card");
+                let bias = nd.layers[il].ffn.as_ref().and_then(|f| f.bias.as_ref()).expect("nemochonk: router bias");
+                rt.lookup_rows(&d, m, 1, bias.addr(), cfg.weights_scale, seq).expect("nemochonk: expert table lookup");
+                match &l.mixer {
+                    Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
+                        nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, (h, dk, dv, r), cfg.eps, cfg.decay_min),
+                    Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } if p0 >= cfg.idx_top_k => {
+                        let kv = &self.kv[il];
+                        nd.mix_attn_card(&mut d, il, [q, k, v, o, idx_k, idx_q, idx_w], (self.card_key(il, 1), self.card_key(il, 0)), (&kv.k, &kv.v, &kv.idx),
+                            cfg.norm_eps, self.attn_dims(), p0, cfg.eps)
+                    }
+                    Mixer::Attn { q, k, v, o, idx_k, .. } =>
+                        nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps),
+                }.expect("nemochonk: mixer on the GPU");
+                let (xc, _) = nd.ffn_read(&d, il, cfg.eps).expect("nemochonk: FFN input");
+                nd.moe_shared(&d, up_sh, down_sh, xc, RELU_CLAMP).expect("nemochonk: shared expert on the card");
+                rt.experts_rows(&d, m, 1, RELU_CLAMP).expect("nemochonk: routed experts on the card");
+                rt.issue_pending(&d, m);
+                rt.combine_rows(&d, nd.sums.addr(), m, 1, seq).expect("nemochonk: MoE combine");
+                nd.ffn_moe_tail_card_pre(&d, il, lat_up, cfg.eps).expect("nemochonk: MoE tail on the card");
+                DEVROUTE_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                t_ffn += t1.elapsed().as_secs_f64();
+                continue;
+            }
             if early_sw && moe_dev && self.moe_early_ok(nd, il) {
                 let Some((_, _, Ffn::Moe { gate_inp, lat_down, lat_up, up_sh, down_sh, up_exps, down_exps, .. })) = &l.ffn else { unreachable!() };
                 let nl = cfg.latent;
@@ -2195,8 +2296,32 @@ impl<'a> NemoModel<'a> {
                 eprintln!("CHECK dev layer {il} ({}): streams rel err {:.2e}", if matches!(l.mixer, Mixer::Gdp { .. }) { "gdp" } else { "attn" }, (num / den.max(1e-30)).sqrt());
             }
         }
-        let logits = if want { nd.head(&lock(), &self.out_w, cfg.eps).expect("nemochonk: head") } else { vec![] };
         if p0 >= cfg.idx_top_k { (self.kv_card, self.card_rows) = (true, p0 + 1); } else { self.dev_rows = p0 + 1; }
+        if dev_seq.is_some() {
+            let d = lock();
+            self.route.as_ref().unwrap().copy_miss(&d).expect("nemochonk: miss counters to host");
+        }
+        let logits = if want { nd.head(&lock(), &self.out_w, cfg.eps).expect("nemochonk: head") } else {
+            if dev_seq.is_some() { lock().parts[0].be.sync().expect("nemochonk: token sync"); }
+            vec![]
+        };
+        if dev_seq.is_some() {
+            let t_adm = std::time::Instant::now();
+            let mut d = lock();
+            assert!(!d.parts[0].be.stalled(), "{NO_ANSWER}");
+            if self.admits() {
+                let (miss, picks, adm) = self.route.as_mut().unwrap().admit_after_token(&mut d);
+                use std::sync::atomic::Ordering::Relaxed;
+                HITS[0].fetch_add(picks.saturating_sub(miss), Relaxed);
+                HITS[1].fetch_add(picks, Relaxed);
+                ADMITS.fetch_add(adm as u64, Relaxed);
+                DEVROUTE_CPU.fetch_add(miss, Relaxed);
+                DEVROUTE_ALL.fetch_add(picks, Relaxed);
+            }
+            self.route.as_mut().unwrap().end_step();
+            ADMIT_NS.fetch_add(t_adm.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            WORKER_NS.store(self.route.as_ref().unwrap().busy_ns(), std::sync::atomic::Ordering::Relaxed);
+        }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF 1 at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
@@ -2205,6 +2330,9 @@ impl<'a> NemoModel<'a> {
             eprintln!("  moe: join {:.1} ms (cpu experts {:.1}, gpu side {:.1}), host routing {:.1} ms, early readback {:.1} ms", JOIN_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, GPUS_NS.swap(0, Relaxed) as f64 / 1e6, ROUTE_NS.swap(0, Relaxed) as f64 / 1e6, EARLY_NS.swap(0, Relaxed) as f64 / 1e6);
             eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms, experts in VRAM {} of {}, admitted {}", R2_NS.swap(0, Relaxed) as f64 / 1e6,
                 M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
+            if dev_seq.is_some() {
+                eprintln!("  device route: worker busy {:.1} ms, admission {:.1} ms", WORKER_NS.load(Relaxed) as f64 / 1e6, ADMIT_NS.swap(0, Relaxed) as f64 / 1e6);
+            }
         }
         logits
     }
