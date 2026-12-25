@@ -12,26 +12,30 @@ pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ
 use GgmlType::*;
 
 impl GgmlType {
-    pub fn from_u32(id: u32) -> anyhow::Result<Self> {
-        Ok(match id {
+    /// The type with ggml type id `id`, None when it is not supported.
+    pub fn of_id(id: u32) -> Option<Self> {
+        Some(match id {
             0 => F32, 1 => F16, 30 => BF16, 43 => F8E4M3, 41 => Q1_0, 42 => Q2_0, 142 => PQ2_0, 34 => TQ1_0, 35 => TQ2_0, 143 => PTQ1_0, 144 => TQ2T, 145 => TQK6, 146 => TQK7, 2 => Q4_0, 3 => Q4_1, 6 => Q5_0, 7 => Q5_1, 8 => Q8_0, 9 => Q8_1, 10 => Q2K, 11 => Q3K, 12 => Q4K, 13 => Q5K, 14 => Q6K, 15 => Q8K,
             16 => IQ2XXS, 17 => IQ2XS, 19 => IQ1S, 29 => IQ1M, 18 => IQ3XXS, 21 => IQ3S, 22 => IQ2S, 23 => IQ4XS, 20 => IQ4NL, 39 => MXFP4, 40 => NVFP4,
             // Never in a file: the load-time repack of FP8-grid BF16 weights (`bf16_to_mxfp8_exact`) makes it.
             141 => MXFP8,
-            _ => {
-                const NAMES: [&str; 44] = ["F32", "F16", "Q4_0", "Q4_1", "", "", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K",
-                    "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S",
-                    "IQ2_S", "IQ4_XS", "I8", "I16", "I32", "I64", "F64", "IQ1_M", "BF16", "", "", "", "TQ1_0", "TQ2_0",
-                    "", "", "", "MXFP4", "NVFP4", "Q1_0", "Q2_0", "F8_E4M3"];
-                // agentionai's llama.cpp fork: the Gyro-L file holds the pair trellis types, which are not ported.
-                const GYRO: [(u32, &str); 3] = [(147, "TQP5"), (148, "TQP6"), (149, "TQP7")];
-                if let Some((_, name)) = GYRO.iter().find(|g| g.0 == id) {
-                    anyhow::bail!("unsupported quant type {name} (ggml type id {id}): of the trellis types of agentionai's llama.cpp fork only TQ2_T, TQK6 and TQK7 (the Gyro-S and Gyro-M files) are supported, not the pair trellis of Gyro-L");
-                }
-                let name = NAMES.get(id as usize).filter(|n| !n.is_empty()).unwrap_or(&"unknown");
-                anyhow::bail!("unsupported quant type {name} (ggml type id {id}); supported: F32 F16 BF16 F8_E4M3 Q1_0 Q2_0 PQ2_0 TQ1_0 TQ2_0 PTQ1_0 TQ2_T TQK6 TQK7 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q8_1 Q8_K Q2_K-Q6_K IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_NL IQ4_XS MXFP4 NVFP4")
-            }
+            _ => return None,
         })
+    }
+    /// `of_id`, with an error that names an unsupported type.
+    pub fn from_u32(id: u32) -> anyhow::Result<Self> {
+        if let Some(t) = Self::of_id(id) { return Ok(t); }
+        const NAMES: [&str; 44] = ["F32", "F16", "Q4_0", "Q4_1", "", "", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K",
+            "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S",
+            "IQ2_S", "IQ4_XS", "I8", "I16", "I32", "I64", "F64", "IQ1_M", "BF16", "", "", "", "TQ1_0", "TQ2_0",
+            "", "", "", "MXFP4", "NVFP4", "Q1_0", "Q2_0", "F8_E4M3"];
+        // agentionai's llama.cpp fork: the Gyro-L file holds the pair trellis types, which are not ported.
+        const GYRO: [(u32, &str); 3] = [(147, "TQP5"), (148, "TQP6"), (149, "TQP7")];
+        if let Some((_, name)) = GYRO.iter().find(|g| g.0 == id) {
+            anyhow::bail!("unsupported quant type {name} (ggml type id {id}): of the trellis types of agentionai's llama.cpp fork only TQ2_T, TQK6 and TQK7 (the Gyro-S and Gyro-M files) are supported, not the pair trellis of Gyro-L");
+        }
+        let name = NAMES.get(id as usize).filter(|n| !n.is_empty()).unwrap_or(&"unknown");
+        anyhow::bail!("unsupported quant type {name} (ggml type id {id}); supported: F32 F16 BF16 F8_E4M3 Q1_0 Q2_0 PQ2_0 TQ1_0 TQ2_0 PTQ1_0 TQ2_T TQK6 TQK7 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q8_1 Q8_K Q2_K-Q6_K IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_NL IQ4_XS MXFP4 NVFP4 MXFP8")
     }
     /// A GPU matvec of this type reads its input as floats, not as int8: the float types (F16 is uploaded as F32)
     /// and the trellis types, whose codebook is not on an int8 grid (as int8 its values are 0.8% off).
@@ -796,6 +800,12 @@ pub(crate) fn unpack_nvfp4(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32))
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn type_ids_resolve_with_and_without_the_error() {
+        for id in 0..256 { assert_eq!(GgmlType::of_id(id), GgmlType::from_u32(id).ok(), "id {id}"); }
+        assert_eq!((GgmlType::of_id(141), GgmlType::of_id(4)), (Some(MXFP8), None));
+        assert!(GgmlType::from_u32(4).unwrap_err().to_string().contains("ggml type id 4"));
+    }
     #[test]
     fn tq_state_in_matches() {
         let mut r = 0x12345678u32;

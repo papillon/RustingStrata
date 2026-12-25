@@ -1266,7 +1266,8 @@ impl Vk {
         Ok((nc, sgs, rows))
     }
     fn wspec(&self, ty: GgmlType) -> [u32; 5] {
-        let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
+        // Every GEMV comes here: `from_u32` would build an error with its message for each id it skips (over 100 for MXFP8).
+        let id = (0..256).find(|&i| GgmlType::of_id(i) == Some(ty)).unwrap_or_else(|| panic!("Vulkan: this kernel does not read {} weights", ty.name()));
         let t = self.2.addr();
         [self.0.llama, id, (ty.block_bytes() * 256 / ty.block_elems()) as u32, t as u32, (t >> 32) as u32]
     }

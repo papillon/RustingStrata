@@ -26,21 +26,6 @@ fn memory_ops_round_trip() {
     }
 }
 
-/// `alloc_host_gpu_reads`: host memory the GPU reads over PCIe (HIP: non-coherent) has a device address and
-/// round-trips through `htod`/`dtoh`.
-#[test]
-fn host_cache_gpu_reads_round_trip() {
-    for (bk, g) in common::backends() {
-        let len = 1 << 20;
-        let Ok(b) = g.alloc_host_gpu_reads(len) else { eprintln!("{bk}: no host allocation"); continue };
-        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
-        g.htod(&src, &b, 0).unwrap();
-        let mut dst = vec![0u8; len];
-        g.dtoh(&b, 0, &mut dst).unwrap();
-        assert_eq!(dst, src, "{bk}");
-    }
-}
-
 /// A memset of more than 4 GiB clears its last bytes too. On RADV one vkCmdFillBuffer of that size stopped at 4 GiB,
 /// so under --chunk dynamic the 16384-token prefill slab (4240 MB in the expert arena) kept old expert bytes past it,
 /// and the combine added them into the zero-expected `mo` rows from 14304 on (NaN logits). The buffer is above
@@ -57,6 +42,21 @@ fn memset_clears_past_4_gib() {
         g.memset(&rusting_strata::backend::Buf::new(a.addr() + 256, bytes - 256, a.clone())).unwrap();
         let tail = g.get::<u8>(&a, bytes - (1 << 20), 1 << 20).unwrap();
         assert!(tail.iter().all(|&b| b == 0), "{bk}: {} of the last 1 MiB not cleared", tail.iter().filter(|&&b| b != 0).count());
+    }
+}
+
+/// `alloc_host_gpu_reads`: host memory the GPU reads over PCIe (HIP: non-coherent) has a device address and
+/// round-trips through `htod`/`dtoh`.
+#[test]
+fn host_cache_gpu_reads_round_trip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20;
+        let Ok(b) = g.alloc_host_gpu_reads(len) else { eprintln!("{bk}: no host allocation"); continue };
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        g.htod(&src, &b, 0).unwrap();
+        let mut dst = vec![0u8; len];
+        g.dtoh(&b, 0, &mut dst).unwrap();
+        assert_eq!(dst, src, "{bk}");
     }
 }
 
