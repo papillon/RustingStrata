@@ -530,3 +530,447 @@ fn mxfp4_devroute_wide_shapes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The down experts by column (`GgmlType::MXFP4Cols`, which `--arena` makes of them for the device route) against the same model
+/// by row, half the experts in VRAM: prompts, decode tokens and drafts bit for bit, and every reader of them used.
+/// The host's decode, forced here, runs a resident expert's rows on the card but its columns on the CPU, so it rounds differently.
+#[test]
+fn down_experts_by_column_match_the_rows() {
+    const NAME: &str = "down_experts_by_column_match_the_rows";
+    if std::env::var_os("NEMO_TEST_COLS").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_COLS", "1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{err}");
+        return assert!(out.status.success() && (err.contains("by column: compared") || err.contains("SKIP")), "the comparison failed");
+    }
+    use rusting_strata::deepseek::mat::BY_COL;
+    let Ok(vk) = rusting_strata::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device") };
+    if !rusting_strata::backend::Backend::moe_f8_cols_ok(&vk) || !cfg!(target_feature = "avx2") { return eprintln!("SKIP: no 8-bit float matrices or no AVX2") }
+    drop(vk);
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_cols_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_cols.gguf");
+    build_impl(&path, 7, Exps::Mxfp4, 12, 10, 768, 1024, 0, true);
+    let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
+    let (mut plain, mut exps) = (0usize, 0usize);
+    for t in g.tensors.values() {
+        if t.name.contains("_exps") { exps += g.bytes(t).len() }
+        else if t.dims.len() == 2 && t.name != "token_embd.weight" { plain += g.bytes(t).len() }
+    }
+    // SAFETY: this process runs only this test; set before the GPU path opens.
+    unsafe {
+        for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_EARLYMOE", "1"),
+                       ("STRATA_NEMO_DEVROUTE", "1"), ("STRATA_NEMO_MTP", "1"), ("STRATA_NEMO_CHUNK", "512")] { std::env::set_var(k, v); }
+        std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9));
+    }
+    let count = || BY_COL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    let run = |rows: bool| {
+        // SAFETY: as above.
+        unsafe { if rows { std::env::set_var("STRATA_NEMO_DOWN_ROWS", "1") } else { std::env::remove_var("STRATA_NEMO_DOWN_ROWS") } }
+        let mut m = NemoModel::new(&g).unwrap();
+        // A prompt over several chunks; a short one, whose rare experts run on the CPU; both with decode tokens after them.
+        let mut out = vec![];
+        for n in [2300, 40] {
+            m.reset();
+            out.push((true, m.prefill(&toks(n, 5)).unwrap()));
+            for t in 11..23u32 { out.push((false, m.step(t).unwrap())); }
+        }
+        // Drafts: a step of two rows, whose experts the worker reads once for both.
+        m.reset();
+        let (ids, last) = greedy_spec(&mut m, &toks(2100, 3), 24);
+        assert!(m.drafts.0 > 0, "no drafts");
+        // The host's decode reads the experts through `matvec_rows`.
+        // SAFETY: as above.
+        unsafe { std::env::set_var("STRATA_NEMO_MTP_HOST", "1"); }
+        drop(m);
+        // As an unload does: the card's experts of the model before are found by their address, which the next one may get.
+        rusting_strata::deepseek::mat::dev_free();
+        let mut h = NemoModel::new(&g).unwrap();
+        // The load above stored the downs as asked; the steps below take the host's paths.
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("STRATA_NEMO_DEVROUTE"); }
+        h.prefill(&toks(300, 9)).unwrap();
+        let host = h.step(3).unwrap();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("STRATA_NEMO_MTP_HOST"); std::env::set_var("STRATA_NEMO_DEVROUTE", "1"); }
+        drop(h);
+        rusting_strata::deepseek::mat::dev_free();
+        out.push((false, last));
+        out.push((false, host));
+        (out, ids)
+    };
+    let (a, ids_a) = run(true);
+    assert_eq!(count(), [0; 4], "rows asked for");
+    let (b, ids_b) = run(false);
+    let c = count();
+    eprintln!("by column: {} units of prompt chunks, {} decode calls on the card, {} experts of the CPU worker, {} other matrices", c[0], c[1], c[2], c[3]);
+    assert!(c.iter().all(|&n| n > 0), "a path did not run by column: {c:?}");
+    for (i, ((prompt, x), (_, y))) in a.iter().zip(&b).enumerate() {
+        let n = x.iter().zip(y).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert!(x.len() == y.len() && x.iter().chain(y).all(|v| v.is_finite()), "output {i}: not finite");
+        if i + 1 == a.len() {
+            let range = x.iter().cloned().fold(f32::MIN, f32::max) - x.iter().cloned().fold(f32::MAX, f32::min);
+            let diff = x.iter().zip(y).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            eprintln!("by column: the host's decode differs by at most {diff:.6} of a range of {range:.3}");
+            assert!(diff <= 0.002 * range, "the host's decode differs by {diff} (range {range})");
+        } else { assert_eq!(n, 0, "output {i} (prompt: {prompt}): {n} of {} logits differ", x.len()); }
+    }
+    assert_eq!(ids_a, ids_b, "the greedy tokens with drafts differ");
+    eprintln!("by column: compared, {} outputs the same bits", a.len() - 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Greedy tokens after a prompt: the trunk alone.
+fn greedy_plain(m: &mut NemoModel, prompt: &[u32], n: usize) -> (Vec<u32>, Vec<f32>) {
+    let mut logits = m.prefill(prompt).unwrap();
+    let mut out = vec![];
+    for i in 0..n {
+        let t = rusting_strata::ops::argmax(&logits) as u32;
+        out.push(t);
+        if i + 1 < n { logits = m.step(t).unwrap(); }
+    }
+    (out, logits)
+}
+
+/// Greedy tokens with the MTP block: each step drafts the token after its own and checks both in one trunk pass.
+fn greedy_spec(m: &mut NemoModel, prompt: &[u32], n: usize) -> (Vec<u32>, Vec<f32>) {
+    let mut logits = m.prefill(prompt).unwrap();
+    let mut ahead: Option<u32> = None;
+    let mut out = vec![];
+    for i in 0..n {
+        let (next, cached) = match ahead.take() {
+            Some(d) => (d, true),
+            None => (rusting_strata::ops::argmax(&logits) as u32, false),
+        };
+        out.push(next);
+        if cached { continue; }
+        if i + 2 < n {
+            let d = m.mtp_draft(next).unwrap();
+            let (ok, l) = m.mtp_verify(next, d).unwrap();
+            logits = l;
+            if ok { ahead = Some(d); }
+            continue;
+        }
+        if i + 1 < n { logits = m.step(next).unwrap(); }
+    }
+    (out, logits)
+}
+
+/// The MTP draft block on the small MXFP4 model with a fifth block (`nextn_predict_layers = 1`): an accepted draft
+/// keeps both rows, a rejected one rolls the trunk and the draft cache back and runs the anchor alone, and a greedy
+/// draft loop emits the trunk's own tokens (one prompt chunk and several).
+#[test]
+fn mtp_draft_verify_matches_the_trunk() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_mtp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_mtp.gguf");
+    build_mtp(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the model opens.
+    unsafe { std::env::set_var("STRATA_NEMO_MTP", "1"); std::env::set_var("STRATA_NEMO_CHUNK", "512"); }
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    assert_eq!(m.cfg.n_mtp, 1, "the file has an MTP block");
+    assert!(m.mtp_ready(), "the draft block is on with STRATA_NEMO_MTP");
+    let close = |a: &[f32], b: &[f32], what: &str| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(diff <= 0.002 * range.max(1e-6), "{what}: logits differ by {diff} of range {range}");
+    };
+    let prompt = toks(2100, 3);
+    let next = 7u32;
+    let x = 11u32;
+    // Reference states from the trunk alone (the draft block is loaded but not called).
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let l_next = m.step(next).unwrap();
+    let toks1 = m.toks.clone();
+    let t_ok = rusting_strata::ops::argmax(&l_next) as u32;
+    let l_ok = m.step(t_ok).unwrap();
+    let toks2 = m.toks.clone();
+    let l_x = m.step(x).unwrap();
+    let toks3 = m.toks.clone();
+    let l_nx = { m.reset(); let _ = m.prefill(&prompt).unwrap(); let _ = m.step(next).unwrap(); m.step(x).unwrap() };
+    let toks_nx = m.toks.clone();
+    // An accepted draft: both rows stay in the caches, the logits are those after the drafted token.
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let _ = m.mtp_draft(next).unwrap();
+    let (ok, l) = m.mtp_verify(next, t_ok).unwrap();
+    assert!(ok, "the trunk accepts its own greedy token {t_ok}");
+    assert_eq!(m.toks, toks2, "an accepted verify keeps both tokens");
+    close(&l, &l_ok, "accepted verify logits");
+    let l_x_got = m.step(x).unwrap();
+    assert_eq!(m.toks, toks3, "the state after an accepted verify continues with the drafted token");
+    close(&l_x_got, &l_x, "step after accept");
+    // A rejected draft: the trunk rolls back to the anchor and its logits are those after it.
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let _ = m.mtp_draft(next).unwrap();
+    let d_bad = (t_ok + 1) % VOCAB as u32;
+    let (ok, l) = m.mtp_verify(next, d_bad).unwrap();
+    assert!(!ok, "the trunk rejects a token it did not pick");
+    assert_eq!(m.toks, toks1, "a rejected verify rolls the drafted token back");
+    close(&l, &l_next, "rejected verify logits");
+    let l_nx_got = m.step(x).unwrap();
+    assert_eq!(m.toks, toks_nx, "the state after a rejected verify continues as the anchor alone");
+    close(&l_nx_got, &l_nx, "step after reject");
+    // The greedy draft loop against the trunk alone, one chunk and several.
+    for chunk in ["64", "7"] {
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::set_var("STRATA_NEMO_CHUNK", chunk) };
+        let before = m.drafts;
+        m.reset();
+        let (ids_s, l_s) = greedy_spec(&mut m, &prompt, 12);
+        let drafts = (m.drafts.0 - before.0, m.drafts.1 - before.1);
+        let toks_s = m.toks.clone();
+        m.reset();
+        let (ids_p, l_p) = greedy_plain(&mut m, &prompt, 12);
+        let toks_p = m.toks.clone();
+        eprintln!("MTP greedy (chunk {chunk}): drafts accepted {}/{}", drafts.1, drafts.0);
+        assert!(drafts.0 > 0 && drafts.1 <= drafts.0, "chunk {chunk}: drafts {drafts:?}");
+        assert_eq!(ids_s, ids_p, "chunk {chunk}: the drafted tokens match the trunk's");
+        assert_eq!(toks_s, toks_p, "chunk {chunk}: the caches hold the same tokens");
+        close(&l_s, &l_p, &format!("chunk {chunk}: final logits"));
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_MTP"); std::env::remove_var("STRATA_NEMO_CHUNK"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+/// The card decode path with the MTP block (`Win`, the route with the draft layer): the verify window of two tokens
+/// and the draft on the card against the host path, on the small MXFP4 model with a fifth draft block. Accepting a
+/// draft, rejecting one (recurrent state snapshot, host caches and draft state restored) and a greedy draft loop must
+/// give the trunk's tokens and logits.
+#[test]
+fn mtp_card_verify_matches_the_host() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_mtpc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_mtp.gguf");
+    build_mtp(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_MTP", "1");
+        std::env::set_var("STRATA_NEMO_CHUNK", "512");
+        std::env::remove_var("STRATA_NEMO_MTP_HOST");
+        std::env::remove_var("STRATA_NEMO_NODRAFT");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let mut m = NemoModel::new(&g).unwrap();
+    let close = |a: &[f32], b: &[f32], what: &str| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(diff <= 0.01 * range.max(1e-6), "{what}: logits differ by {diff} of range {range}");
+    };
+    let prompt = toks(2100, 3);
+    let next = 7u32;
+    let x = 11u32;
+    // First card step: builds Win and the route with the draft layer.
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let l_next = m.step(next).unwrap();
+    assert!(m.mtp_card_active(), "the card decode path did not build");
+    // The card's single-token step against the host path after the same prompt.
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::set_var("STRATA_NEMO_MTP_HOST", "1") };
+    let mut h = NemoModel::new(&g).unwrap();
+    h.reset();
+    let _ = h.prefill(&prompt).unwrap();
+    let l_host = h.step(next).unwrap();
+    unsafe { std::env::remove_var("STRATA_NEMO_MTP_HOST") };
+    close(&l_next, &l_host, "card single step vs host");
+    let t_ok = rusting_strata::ops::argmax(&l_next) as u32;
+    let l_ok = m.step(t_ok).unwrap();
+    // Accepted draft: both rows kept, the logits are those after the drafted token.
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let _ = m.mtp_draft(next).unwrap();
+    let (ok, l) = m.mtp_verify(next, t_ok).unwrap();
+    assert!(ok, "the card verify accepts the trunk's own greedy token {t_ok}");
+    assert!(m.toks.len() == prompt.len() + 2 && m.toks[prompt.len()] == next && m.toks[prompt.len() + 1] == t_ok);
+    close(&l, &l_ok, "card accepted verify logits");
+    // The continuation after the accepted draft matches a single step of the drafted token.
+    let l_x_got = m.step(x).unwrap();
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let _ = m.step(next).unwrap();
+    let _ = m.step(t_ok).unwrap();
+    let l_x_ref = m.step(x).unwrap();
+    close(&l_x_got, &l_x_ref, "card step after accept");
+    // Rejected draft: rolled back, the anchor runs alone.
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let l_anchor = m.step(next).unwrap();
+    let t_bad = (rusting_strata::ops::argmax(&l_anchor) as u32 + 1) % VOCAB as u32;
+    let l_after_bad = m.step(x).unwrap();
+    m.reset();
+    let _ = m.prefill(&prompt).unwrap();
+    let _ = m.mtp_draft(next).unwrap();
+    let (ok, l) = m.mtp_verify(next, t_bad).unwrap();
+    assert!(!ok, "the card verify rejects a token the trunk did not pick");
+    close(&l, &l_anchor, "card rejected verify logits");
+    let l_after_bad_got = m.step(x).unwrap();
+    close(&l_after_bad_got, &l_after_bad, "card step after reject");
+    // The greedy draft loop against the card's own single-token steps (the same kernels: a near tie can flip between
+    // the GPU and the host's expert path, as the device-route tests show).
+    m.reset();
+    let (ids_c, l_c) = greedy_spec(&mut m, &prompt, 12);
+    let drafts = m.drafts;
+    assert!(drafts.0 > 0 && drafts.1 <= drafts.0, "card drafts {drafts:?}");
+    m.reset();
+    let (ids_p, l_p) = greedy_plain(&mut m, &prompt, 12);
+    eprintln!("card MTP greedy: drafts accepted {}/{}, tokens match the card's plain steps: {}", drafts.1, drafts.0, ids_c == ids_p);
+    assert_eq!(ids_c, ids_p, "the card path's drafted tokens match its own steps");
+    close(&l_c, &l_p, "card greedy vs plain logits");
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_MTP_HOST"); std::env::remove_var("STRATA_NEMO_MTP"); std::env::remove_var("STRATA_NEMO_CHUNK"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The card decode path with the MTP block where the expert cache stays as it is (`--fixed-experts`): half the experts are in
+/// VRAM, the CPU worker runs the others, and no admission follows a step. Every step must still be one of its own for the
+/// worker: one and two tokens at a time against the host path. In a child process, whose budget is set before the GPU opens.
+#[test]
+fn mtp_card_steps_without_admission_match_the_host() {
+    const NAME: &str = "mtp_card_steps_without_admission_match_the_host";
+    if std::env::var_os("NEMO_TEST_HELD").is_none() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args([NAME, "--exact", "--nocapture"])
+            .env("NEMO_TEST_HELD", "1").output().unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "the child run failed");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_held_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_mtp.gguf");
+    build_mtp(&path);
+    let g = Gguf::open(&path).unwrap();
+    let (mut plain, mut exps) = (0usize, 0usize);
+    for t in g.tensors.values() {
+        if t.name.contains("_exps") { exps += g.bytes(t).len() }
+        else if t.dims.len() == 2 && t.name != "token_embd.weight" { plain += g.bytes(t).len() }
+    }
+    // SAFETY: the only test of the child, before the GPU path opens.
+    unsafe {
+        for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"), ("STRATA_NEMO_FAST", "1"), ("STRATA_NEMO_MTP", "1"), ("STRATA_NEMO_CHUNK", "512"), ("STRATA_NEMO_NOADMIT", "1")] {
+            std::env::set_var(k, v);
+        }
+        std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9));
+    }
+    let prompt = toks(2100, 3);
+    let mut m = NemoModel::new(&g).unwrap();
+    m.reset();
+    let (ids, l) = greedy_spec(&mut m, &prompt, 16);
+    assert!(m.mtp_card_active(), "the card decode path did not build");
+    m.reset();
+    let (ids_1, l_1) = greedy_plain(&mut m, &prompt, 16);
+    let (_, slots, _) = rusting_strata::deepseek::mat::dev_info().unwrap();
+    // SAFETY: as above, no other thread reads the environment.
+    unsafe { std::env::set_var("STRATA_NEMO_MTP_HOST", "1") };
+    let mut h = NemoModel::new(&g).unwrap();
+    h.reset();
+    let (ids_h, l_h) = greedy_plain(&mut h, &prompt, 16);
+    let close = |a: &[f32], b: &[f32], what: &str| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("{what}: logits differ by {diff} of range {range}");
+        assert!(diff <= 0.01 * range.max(1e-6), "{what}: logits differ by {diff} of range {range}");
+    };
+    eprintln!("expert matrices in VRAM: {slots}; drafts {:?}; tokens {ids:?}, one at a time {ids_1:?}, host {ids_h:?}", m.drafts);
+    assert_eq!((&ids, &ids_1), (&ids_h, &ids_h), "the tokens of the host path");
+    close(&l_1, &l_h, "one token at a time");
+    close(&l, &l_h, "two tokens at a time");
+    // The host's tokens as the drafts: each is accepted, and the logits are those of the window's second row.
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("STRATA_NEMO_MTP_HOST") };
+    m.reset();
+    m.prefill(&prompt).unwrap();
+    for p in ids_h[..14].chunks(2) {
+        let _ = m.mtp_draft(p[0]).unwrap();
+        assert!(m.mtp_verify(p[0], p[1]).unwrap().0, "the card accepts the host's token");
+    }
+    close(&m.step(ids_h[14]).unwrap(), &l_h, "two accepted tokens at a time");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A checkpoint, decode tokens whose rows the card's caches take, a restore, and a continuation short enough to run
+/// on the host (it puts no rows up): the next token on the card must read the continuation's rows there, not the
+/// rows the dropped decode tokens left at the same positions. Against the same pieces read afresh.
+#[test]
+fn restore_drops_the_rows_the_card_holds_past_the_checkpoint() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_restore_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_restore.gguf");
+    build_mtp(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+    }
+    let g = Gguf::open(&path).unwrap();
+    for mtp in [false, true] {
+        // SAFETY: ENV_LOCK held.
+        unsafe { if mtp { std::env::set_var("STRATA_NEMO_MTP", "1") } else { std::env::remove_var("STRATA_NEMO_MTP") } }
+        let mut m = NemoModel::new(&g).unwrap();
+        let (prompt, cont) = (toks(2300, 5), toks(40, 9));
+        m.reset();
+        m.prefill(&prompt).unwrap();
+        let ck = m.checkpoint();
+        for t in 0..44u32 { m.step((40 + 5 * t) % VOCAB as u32).unwrap(); }
+        m.restore(&ck);
+        m.prefill(&cont).unwrap();
+        let got = [m.step(11).unwrap(), m.step(12).unwrap()];
+        m.reset();
+        m.prefill(&prompt).unwrap();
+        m.prefill(&cont).unwrap();
+        let fresh = [m.step(11).unwrap(), m.step(12).unwrap()];
+        for (i, (a, b)) in got.iter().zip(&fresh).enumerate() {
+            let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+            let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            eprintln!("mtp {mtp}, token {i} after the restored continuation: max diff {max:.5} of a logit range {range:.3}");
+            assert!(max <= 0.002 * range, "mtp {mtp}, token {i}: after a restore the card reads rows of the dropped tokens ({max} of a range {range})");
+        }
+    }
+    // A rejected draft drops its row the same way: the window wrote two rows on the card, the second is gone. With the
+    // answer ending there and a short turn on the host, the next window reads the turn's row at that position.
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::set_var("STRATA_NEMO_MTP", "1"); std::env::set_var("STRATA_NEMO_CHUNK", "512"); }
+    let mut m = NemoModel::new(&g).unwrap();
+    let (prompt, cont, next) = (toks(2100, 3), toks(40, 9), 7u32);
+    m.reset();
+    m.prefill(&prompt).unwrap();
+    let after = rusting_strata::ops::argmax(&m.step(next).unwrap()) as u32;
+    m.reset();
+    m.prefill(&prompt).unwrap();
+    let _ = m.mtp_draft(next).unwrap();
+    let (ok, _) = m.mtp_verify(next, (after + 1) % VOCAB as u32).unwrap();
+    assert!(!ok && m.mtp_card_active(), "the card window rejects a token the trunk did not pick");
+    m.prefill(&cont).unwrap();
+    let got = [m.step(11).unwrap(), m.step(12).unwrap()];
+    m.reset();
+    m.prefill(&prompt).unwrap();
+    m.step(next).unwrap();
+    m.prefill(&cont).unwrap();
+    let fresh = [m.step(11).unwrap(), m.step(12).unwrap()];
+    for (i, (a, b)) in got.iter().zip(&fresh).enumerate() {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("token {i} after a rejected draft and a short turn: max diff {max:.5} of a logit range {range:.3}");
+        assert!(max <= 0.002 * range, "token {i}: after a rejected draft the card reads the dropped row ({max} of a range {range})");
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_NOADMIT"); std::env::remove_var("STRATA_NEMO_MTP"); std::env::remove_var("STRATA_NEMO_CHUNK"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
