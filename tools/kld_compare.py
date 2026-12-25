@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Compare two `perplexity --kld-base` files: KLD, top-token agreement, both PPLs, and how many cells moved.
+"""Compare two `perplexity --kld-base` files: KLD, top-token agreement, approximate PPLs, and how many cells moved.
 
     tools/kld_compare.py a.bin b.bin [--quiet]
 
 The file (written by `log_probs` in src/main.rs) is llama-perplexity's: `_logits_`, `n`, `n_vocab`, `n_chunks`
 (u32 each), the `n_chunks * n` token ids (u32), then one row per scored position: the row's scale and offset (two
-f32, as their u16 halves) and `n_vocab` u16 values, `logp(v) = offset + q(v) * scale` after dequantization. Two
-builds of the engine that run the same kernels write byte-identical files; a kernel whose sums are reordered moves
+f32, as their u16 halves) and `n_vocab` u16 values, `logp(v) = offset + q(v) * scale` after dequantization.
+The 16-nat floor can increase the reconstructed probability mass; KLD renormalizes each row.
+The PPLs reconstructed from the dump are approximations; prefer the engine's direct PPL output.
+Two builds of the engine that run the same kernels write byte-identical files; a kernel whose sums are reordered moves
 the log-probabilities by a few ulp, below the u16 quantum (16 nats / 65535 = 2.4e-4), so most cells stay equal and
 a few move by one step.
 
@@ -80,7 +82,8 @@ def main():
         la = oa + qa.astype(np.float64) * sa
         lb = ob + qb.astype(np.float64) * sb
         pa = np.exp(la)
-        klds.append(float(np.sum(pa * (la - lb))))
+        za, zb = np.sum(pa), np.sum(np.exp(lb))
+        klds.append(float(np.sum(pa * (la - lb)) / za + np.log(zb / za)))
         top1 += int(np.argmax(la) == np.argmax(lb))
         d = int(np.count_nonzero(qa != qb))
         cells += len(qa)
@@ -93,7 +96,7 @@ def main():
     kld = float(np.mean(klds))
     if not a.quiet:
         print(f"positions {total}, vocab {nva}, chunks {ncha}")
-        print(f"PPL       base {np.exp(nll_a / total):.6f}   new {np.exp(nll_b / total):.6f}   "
+        print(f"PPL (dump approximation) base {np.exp(nll_a / total):.6f}   new {np.exp(nll_b / total):.6f}   "
               f"delta {np.exp(nll_b / total) - np.exp(nll_a / total):+.6f}")
         print(f"top-1     {top1}/{total} ({100.0 * top1 / total:.3f}%)")
         print(f"kld       mean {kld:.3e} nats, max row {max(klds):.3e}")
