@@ -4,6 +4,8 @@
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub(crate) mod mxfp4;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+pub(crate) mod mxfp4_cols;
 
 use crate::model::Model;
 use crate::ops;
