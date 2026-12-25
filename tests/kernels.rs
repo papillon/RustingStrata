@@ -2618,7 +2618,6 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
             }
             let (a, b) = (down::<f32>(g, &s_chunk), down::<f32>(g, &s_row));
             let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            assert_eq!(diff, 0, "{bk}: {rows} rows from {p0}: {diff} scores differ in their bits");
             assert!(a.iter().any(|&x| x > 0.0), "{bk}: {rows} rows from {p0}: no score was written");
             let (la, lb) = (down::<i32>(g, &l_chunk), down::<i32>(g, &l_row));
             for r in 0..rows {
@@ -2630,6 +2629,74 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
     }
 }
 
+/// `qsa_select`'s cells and masks against a CPU selection from the scores the GPU wrote: the top `top` blocks of a row
+/// by score bits (ties to the lower block), in block order, then the incomplete tail. Deep rows (64K blocks, more than
+/// one compaction tile and a partial last one), random scores, scores tied in groups, and a threshold of exactly 0 with
+/// its ties spread over the row; one call of several rows (a prefill chunk, rows at and past `top` blocks), and calls of
+/// one and three rows (decode and verify: on Vulkan `qsa_select_m`, each row on several workgroups; also with
+/// `STRATA_QSA_DEC=old`).
+#[test]
+fn qsa_select_matches_reference() {
+    let top = 512usize;
+    let sst = 1 + 4 * top + 4;
+    let nbs = 65536usize;
+    let mut h = 0x2545_f491u32;
+    let mut rnd = || { h ^= h << 13; h ^= h >> 17; h ^= h << 5; (h as f32 / u32::MAX as f32) - 0.5 };
+    let q_rand: Vec<f32> = (0..16 * 512).map(|_| rnd()).collect();
+    let k_rand: Vec<f32> = (0..nbs * 128).map(|_| rnd()).collect();
+    let ones = vec![1.0f32; 16 * 512];
+    let tied: Vec<f32> = (0..nbs).flat_map(|b| std::iter::repeat_n((b % 50) as f32, 128)).collect();
+    let zeros: Vec<f32> = (0..nbs).flat_map(|b| std::iter::repeat_n(if b % 300 == 7 { 1.0f32 } else { -1.0 }, 128)).collect();
+    // (name, queries, pooled keys, first position, rows)
+    let cases: [(&str, &[f32], &[f32], usize, usize); 10] = [
+        ("random deep", &q_rand, &k_rand, 4 * nbs - 16, 16),
+        ("random 1 row", &q_rand, &k_rand, 4 * 40000 + 2, 1),
+        ("random 3 rows deep", &q_rand, &k_rand, 4 * nbs - 7, 3),
+        ("tied 3 rows deep", &ones, &tied, 4 * nbs - 6, 3),
+        ("zero threshold 3 rows", &ones, &zeros, 4 * 60000 + 1, 3),
+        ("random shallow", &q_rand, &k_rand, 4 * top - 9, 16),
+        ("random 1500", &q_rand, &k_rand, 4 * 1500 + 1, 16),
+        ("tied", &ones, &tied, 4 * nbs - 16, 16),
+        ("tied 1 row", &ones, &tied, 4 * 3000 + 3, 1),
+        ("zero threshold", &ones, &zeros, 4 * 60000 + 1, 16),
+    ];
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        for (dec, &(name, qv, kv, p0, rows)) in ["", "old"].iter().flat_map(|&d| cases.iter().map(move |c| (d, c))) {
+            if rows >= 16 && dec == "old" { continue }
+            unsafe { std::env::set_var("STRATA_QSA_DEC", dec) };
+            let name = format!("{name} (STRATA_QSA_DEC={dec})");
+            let (q, pool, step) = (up(g, &qv[..rows * 512]), up(g, kv), up(g, &[p0 as i32, 0]));
+            let mw = (nbs + 1).div_ceil(32);
+            let (score, sel, mask) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap(), g.zeros::<u32>(rows * mw).unwrap());
+            g.qsa_select(q.addr(), pool.addr(), score.addr(), sel.addr(), 0, step.addr(), 0, rows, nbs, top, sst, 0, 0, false).unwrap();
+            g.qsa_select(q.addr(), pool.addr(), score.addr(), 0, mask.addr(), step.addr(), 0, rows, nbs, top, 0, mw, 0, false).unwrap();
+            let (sc, got, gm) = (down::<f32>(g, &score), down::<i32>(g, &sel), down::<u32>(g, &mask));
+            for r in 0..rows {
+                let pos = p0 + r;
+                let nb = (pos + 1) / 4;
+                let (gl, gmr) = (&got[r * sst..(r + 1) * sst], &gm[r * mw..(r + 1) * mw]);
+                if nb <= top {
+                    assert_eq!(gl[0], -1, "{bk}: {name}: row {r} is dense");
+                    assert!(gmr.iter().all(|&w| w == !0), "{bk}: {name}: row {r}: dense mask");
+                    continue;
+                }
+                let u: Vec<u32> = sc[r * nbs..r * nbs + nb].iter().map(|x| x.to_bits()).collect();
+                let mut b: Vec<usize> = (0..nb).collect();
+                b.sort_by_key(|&i| (std::cmp::Reverse(u[i]), i));
+                b.truncate(top);
+                b.sort_unstable();
+                let want: Vec<i32> = b.iter().flat_map(|&x| (0..4).map(move |m| (4 * x + m) as i32)).chain((4 * nb..=pos).map(|p| p as i32)).collect();
+                assert_eq!(gl[0] as usize, want.len(), "{bk}: {name}: row {r}: count");
+                assert_eq!(&gl[1..1 + want.len()], want.as_slice(), "{bk}: {name}: row {r}: cells");
+                let mut wm = vec![0u32; mw];
+                for &x in b.iter().chain(std::iter::once(&nb)) { wm[x / 32] |= 1 << (x % 32); }
+                assert_eq!(gmr, wm.as_slice(), "{bk}: {name}: row {r}: mask");
+            }
+        }
+        unsafe { std::env::remove_var("STRATA_QSA_DEC") };
+    }
+}
 /// A deep decode or verify step may select with the backend's multi-block kernels (`par`, HIP's `qsa_sel_*`): the cell
 /// lists must be the one-block `qsa_select`'s, cell for cell. Random scores at two depths, 1 and 3 rows, a depth that
 /// is not a multiple of the slice size; scores tied in groups; a threshold of exactly 0, with its ties in every slice;

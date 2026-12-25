@@ -96,7 +96,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("quant_xq", include_bytes!("spv/quant_xq.spv")),
     ("qsa_pool", include_bytes!("spv/qsa_pool.spv")),
     ("qsa_score", include_bytes!("spv/qsa_score.spv")),
+    ("qsa_score_s", include_bytes!("spv/qsa_score_s.spv")),
     ("qsa_select", include_bytes!("spv/qsa_select.spv")),
+    ("qsa_select_m", include_bytes!("spv/qsa_select_m.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
     ("router_topk", include_bytes!("spv/router_topk.spv")),
@@ -144,8 +146,9 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the scratch of `qsa_select_m`
+/// (made at first use).
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, std::sync::OnceLock<Buf>);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -733,6 +736,7 @@ impl Vk {
             Buf::new(0, 0, ()),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
@@ -1444,6 +1448,14 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 }
 
 #[allow(unused_variables)]
+/// Prefill chunks score with `qsa_score_s` (the f32 scores, bit for bit `qsa_score`'s); `STRATA_QSA_SCORE=old` takes the
+/// per-8-rows `qsa_score` as on CUDA (A/B).
+/// Workgroups a row of `qsa_select_m` (at most 64), and its scratch words a row (zeroed; up to 16 rows): three
+/// histograms of 2048, 8 state words, two counts a workgroup. Both as in qsa_select_m.comp.
+const QSA_M_WG: usize = 16;
+const QSA_M_ROW: usize = 3 * 2048 + 8 + 128;
+
+static QSA_SCORE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SCORE").unwrap_or_default());
 
 impl Vk {
     /// One `hc_norm` launch (hc x nt workgroups) for the write, the norms and, with `xq` not 0, the quantization of the
@@ -1486,6 +1498,7 @@ impl Backend for Vk {
             self.2.clone(),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -2401,8 +2414,33 @@ impl Backend for Vk {
     }
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
-        self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
-        self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
+        let args: [&dyn Arg; 8] = [&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)];
+        if rows >= 16 && *QSA_SCORE != "old" {
+            // A prefill chunk: `qsa_score_s`, the same scores to the bit. RX 9070 XT, one layer's 64 calls of a 4096-row
+            // chunk at 252K positions: 73.9 ms with `qsa_score`, 34.2 with `qsa_score_s`.
+            self.run("qsa_score_s", &[], [64, rows.div_ceil(8), 1], &args)?;
+        } else {
+            // A decode or verify step: 256 workgroups instead of 64, so one row's blocks spread over the card (the warps
+            // stride by the grid width: the same scores). RX 9070 XT, 245K positions, a layer's score: 1 row 39.6 ->
+            // 23.5 us, 3 rows 69.7 -> 53.5 us (128: 25.6 / 58.0, 512: 22.2 / 49.8).
+            // 1 row cold (as in the model) reads the 31.5 MB pool at 245K in 47.6 us: the card's read bandwidth.
+            let gx = if rows <= 8 { 256 } else { 64 };
+            self.run("qsa_score", &[], [gx, rows.div_ceil(8), 1], &args)?;
+        }
+        let sargs: [&dyn Arg; 9] = [&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)];
+        // A decode or verify step (cell lists): `qsa_select_m` spreads each row over QSA_M_WG workgroups in five
+        // launches; the same cells. RX 9070 XT, a layer's select at 245K positions: 1 row 86.6 -> 9.3 us, 3 rows 87.4
+        // -> 11.2 us; 127K 59.5 -> 8.3 / 10.0 us (16 workgroups a row; 32: 8.8 / 16.5, 64: 12.3 / 28.6 at 245K).
+        // `STRATA_QSA_DEC=old` keeps `qsa_select` (read at each call: decode records it once into its graphs).
+        if rows < 16 && mw == 0 && nbs % 4 == 0 && score % 16 == 0 && nbs.div_ceil(QSA_M_WG) + 4 < 65536
+            && std::env::var("STRATA_QSA_DEC").as_deref() != Ok("old") {
+            let h = self.6.get_or_init(|| self.alloc(16 * QSA_M_ROW * 4).expect("qsa_select_m scratch")).addr();
+            for pass in 0..5u32 {
+                self.run("qsa_select_m", &[0, pass], [QSA_M_WG, rows, 1], &[&score, &sel, &h, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32)])?;
+            }
+            return Ok(());
+        }
+        self.run("qsa_select", &[], [rows, 1, 1], &sargs)
     }
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");

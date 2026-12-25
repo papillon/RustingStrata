@@ -1,0 +1,48 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// qsa_score for prefill chunks, after qsa_score_s in kernels.cu (see there): every score is qsa_score's to the bit.
+// Workgroup (x, y), warp w scores blocks 8x + w, + 512, ... for query rows 8y .. 8y + 7 (row r at position
+// step[0] + r0 + r; 4 normed, roped heads of 128 at q + 512 r) into score[r * nbs + b]. Two changes against
+// qsa_score, neither touching the arithmetic of a score:
+// - each lane keeps its dims (4 lane .. 4 lane + 3) of the 8 rows x 4 heads in registers instead of reading them
+//   from shared memory for every block;
+// - the lane partials (qsa_dot4: the lane -> dims mapping and the expression of qsa_score) of the 8 rows x 4 heads are
+//   summed by one scatter reduction: 31 shuffles for 32 sums instead of 5 each. It pairs lanes by the same xor offsets
+//   in the same order (16, 8, .., 1) as warp_sum, and a float add is commutative, so each sum is warp_sum's to the bit.
+//   The relu, the head sum (heads 0 .. 3 in order, from 0.0) and the final division are qsa_score's.
+layout(push_constant) uniform P { F32 q; F32 pool; F32 score; I32 step; int r0; uint rows; uint nbs; uint top; } p;
+
+float qsa_dot4(vec4 qv, vec4 k) { return qv.x * k.x + qv.y * k.y + qv.z * k.z + qv.w * k.w; }
+
+void main() {
+    uint r1 = gl_WorkGroupID.y * 8, n = min(8u, p.rows - r1), p0 = uint(p.step.v[0] + p.r0) + r1;
+    uint w = WARP, lane = LANE, nbm = (p0 + n) / 4;
+    if (nbm <= p.top) return;
+    vec4 qr[32];
+    [[unroll]] for (uint i = 0; i < 32; i++) {
+        uint j = i / 4, o = (r1 + j) * 512 + (i % 4) * 128 + 4 * lane;
+        qr[i] = j < n ? vec4(p.q.v[o], p.q.v[o + 1], p.q.v[o + 2], p.q.v[o + 3]) : vec4(0.0);
+    }
+    uint jo = lane / 4, h0 = lane & ~3u, base = gl_SubgroupInvocationID - lane;  // lane ends with row jo, head lane - h0
+    uint j = jo, nbj = (p0 + j + 1) / 4;
+    for (uint b = gl_WorkGroupID.x * 8 + w; b < nbm; b += gl_NumWorkGroups.x * 8) {
+        uint o = b * 128 + 4 * lane;
+        vec4 k = vec4(p.pool.v[o], p.pool.v[o + 1], p.pool.v[o + 2], p.pool.v[o + 3]);
+        float v[32];
+        [[unroll]] for (uint i = 0; i < 32; i++) v[i] = qsa_dot4(qr[i], k);
+        bool hi = (lane & 16) != 0;
+        [[unroll]] for (uint i = 0; i < 16; i++) { float keep = hi ? v[i + 16] : v[i], send = hi ? v[i] : v[i + 16]; v[i] = keep + subgroupShuffleXor(send, 16); }
+        hi = (lane & 8) != 0;
+        [[unroll]] for (uint i = 0; i < 8; i++) { float keep = hi ? v[i + 8] : v[i], send = hi ? v[i] : v[i + 8]; v[i] = keep + subgroupShuffleXor(send, 8); }
+        hi = (lane & 4) != 0;
+        [[unroll]] for (uint i = 0; i < 4; i++) { float keep = hi ? v[i + 4] : v[i], send = hi ? v[i] : v[i + 4]; v[i] = keep + subgroupShuffleXor(send, 4); }
+        hi = (lane & 2) != 0;
+        [[unroll]] for (uint i = 0; i < 2; i++) { float keep = hi ? v[i + 2] : v[i], send = hi ? v[i] : v[i + 2]; v[i] = keep + subgroupShuffleXor(send, 2); }
+        hi = (lane & 1) != 0;
+        { float keep = hi ? v[1] : v[0], send = hi ? v[0] : v[1]; v[0] = keep + subgroupShuffleXor(send, 1); }
+        float r = max(v[0], 0.0), s = 0.0;
+        [[unroll]] for (uint h = 0; h < 4; h++) s += subgroupShuffle(r, base + h0 + h);
+        if (lane == h0 && j < n && nbj > p.top && b < nbj) p.score.v[(r1 + j) * p.nbs + b] = fdiv(s, sqrt_(128.0));
+    }
+}

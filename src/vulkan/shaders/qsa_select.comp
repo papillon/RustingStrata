@@ -1,10 +1,20 @@
 #version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
 layout(local_size_x = 1024) in;
 #include "common.glsl"
 // QSA block selection, as qsa_select in kernels.cu (see there): workgroup r keeps the top `top` blocks of row r by
 // score (ties to the lower block), in block order, as a cell list (mw = 0) or a block mask (mw > 0).
+// The cells are kernels.cu's; the passes over the row are not (RX 9070 XT, one layer's 64 calls of a 4096-row chunk
+// at 252K positions: 72.1 -> 5.6 ms; one decode row at 245K: 145 -> 88 us):
+// - the radix select takes digits of 11, 11 and 10 bits (3 passes over the row instead of 4); thr and kk, the top-th
+//   largest bits and how many equal to them to take, do not depend on the digit widths;
+// - a subgroup whose matching scores all fall in one bin (most of them in the first pass: the scores share their
+//   exponent) adds them with one shared atomic instead of one each;
+// - the ordered compaction walks the row in coalesced tiles of 1024 blocks with a running count (one pass instead of a
+//   count and a write pass over a contiguous chunk a thread).
 layout(push_constant) uniform P { F32 score; I32 sel; U32 mask; I32 step; int r0; uint nbs; uint top; uint sst; uint mw; } p;
-shared uint hist[256], sthr, skk;
+shared uint hist[2048], sthr, skk;
 shared uint ws[32];
 
 // Exclusive prefix sum over the workgroup; tot gets the total.
@@ -28,39 +38,50 @@ void main() {
         return;
     }
     uint thr = 0, hi = 0, kk = p.top;
-    for (int sh = 24; sh >= 0; sh -= 8) {
-        for (uint i = tid; i < 256; i += n) hist[i] = 0;
+    for (uint d = 0; d < 3; d++) {
+        uint sh = d == 0 ? 21 : d == 1 ? 10 : 0, nbin = d == 2 ? 1024 : 2048;
+        for (uint i = tid; i < 2048; i += n) hist[i] = 0;
         barrier();
-        for (uint i = tid; i < nb; i += n) {
-            uint u = floatBitsToUint(p.score.v[uo + i]);
-            if ((u & hi) == thr) atomicAdd(hist[(u >> sh) & 255], 1);
+        for (uint i0 = 0; i0 < nb; i0 += n) {  // the same trip count for every thread: the subgroup operations see all lanes
+            uint i = i0 + tid, u = i < nb ? floatBitsToUint(p.score.v[uo + i]) : 0;
+            bool m = i < nb && (u & hi) == thr;
+            uint bin = (u >> sh) & (nbin - 1), lo = subgroupMin(m ? bin : ~0u);
+            if (subgroupAll(!m || bin == lo)) {
+                uint c = subgroupBallotBitCount(subgroupBallot(m));
+                if (subgroupElect() && c > 0) atomicAdd(hist[lo], c);
+            } else if (m) atomicAdd(hist[bin], 1);
         }
         barrier();
-        if (tid == 0) {
-            uint bin = 255;
-            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
-            sthr = thr | bin << sh; skk = kk;
+        // The highest bin whose count, with the bins above it, reaches kk (kernels.cu's walk down from the top bin):
+        // thread t sums bins nbin-1-2t and nbin-2-2t, the scan adds the bins above them.
+        bool own = 2 * tid < nbin;
+        uint hb = nbin - 1 - 2 * min(tid, nbin / 2 - 1), h1 = own ? hist[hb] : 0, h0 = own ? hist[hb - 1] : 0, tot;
+        uint e = block_scan(h1 + h0, tot);
+        if (own && e < kk && e + h1 + h0 >= kk) {
+            bool first = e + h1 >= kk;
+            sthr = thr | (first ? hb : hb - 1) << sh; skk = kk - (first ? e : e + h1);
         }
         barrier();
-        thr = sthr; kk = skk; hi |= 255u << sh;
+        thr = sthr; kk = skk; hi |= (nbin - 1) << sh;
         barrier();
     }
     if (p.mw > 0) {
         for (uint i = tid; i < p.mw; i += n) p.mask.v[mo + i] = 0;
         barrier();
     }
-    uint cs = (nb + n - 1) / n, i0 = min(nb, tid * cs), i1 = min(nb, i0 + cs), gt = 0, eq = 0, tg, te;
-    for (uint i = i0; i < i1; i++) { uint u = floatBitsToUint(p.score.v[uo + i]); gt += u > thr ? 1 : 0; eq += u == thr ? 1 : 0; }
-    gt = block_scan(gt, tg);
-    eq = block_scan(eq, te);
-    for (uint i = i0; i < i1; i++) {
-        uint u = floatBitsToUint(p.score.v[uo + i]);
-        if (u > thr || (u == thr && eq < kk)) {
+    // Ordered compaction: every block above thr and the first kk equal to it, each at its rank among those.
+    uint bg = 0, be = 0;
+    for (uint i0 = 0; i0 < nb; i0 += n) {
+        uint i = i0 + tid, u = i < nb ? floatBitsToUint(p.score.v[uo + i]) : 0;
+        uint g = i < nb && u > thr ? 1 : 0, e = i < nb && u == thr ? 1 : 0, tot;
+        uint x = block_scan(g << 16 | e, tot);  // a tile's counts fit in 16 bits each
+        uint gt = bg + (x >> 16), eq = be + (x & 0xffffu);
+        if (g == 1 || (e == 1 && eq < kk)) {
             uint o = gt + min(eq, kk);
             if (p.mw > 0) atomicOr(p.mask.v[mo + (i >> 5)], 1u << (i & 31));
             else for (uint m = 0; m < 4; m++) p.sel.v[so + 1 + 4 * o + m] = int(4 * i + m);
         }
-        gt += u > thr ? 1 : 0; eq += u == thr ? 1 : 0;
+        bg += tot >> 16; be += tot & 0xffffu;
     }
     if (p.mw > 0) { if (tid == 0) atomicOr(p.mask.v[mo + (nb >> 5)], 1u << (nb & 31)); }
     else {
