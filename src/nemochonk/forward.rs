@@ -303,16 +303,23 @@ struct Packs { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize }
 /// A BF16 matrix outside the routed experts whose values all lie on an FP8 grid (each block of 32 along a row an E4M3
 /// value times one power of two, as weights dequantised from block-scaled FP8 are) comes back as MXFP8: the same values
 /// in 33 bytes a block instead of 64 (`quant::bf16_blocks_to_mxfp8`, exact to the bit or nothing: a matrix with a block off
-/// the grid stays BF16, the check stopping at that block). Which of a file's matrices qualify is decided per matrix at load;
-/// the `detail` line says how many. Only on the CPU and on Vulkan: CUDA and HIP have no MXFP8 kernels, so there the
-/// matrices stay BF16. `STRATA_NEMO_NOFP8=1` turns it off.
+/// the grid stays BF16, the check stopping at that block). Matrices already stored as MXFP8 in the file (type 141, from
+/// `tools/convert_nemochonk_mxfp8.py`) are used as stored and not repacked. Which of a file's BF16 matrices qualify is
+/// decided per matrix at load; the `detail` line says how many. Only on the CPU and on Vulkan: CUDA and HIP have no MXFP8
+/// kernels, so a stored MXFP8 matrix is refused at load there and a BF16 matrix stays BF16. `STRATA_NEMO_NOFP8=1` turns
+/// the load-time BF16 repack off; stored MXFP8 tensors are still read as MXFP8.
 fn repack_fp8(name: &str, m: &Mat) -> Option<Box<[u8]>> {
     use crate::quant::GgmlType;
     if m.ty != GgmlType::BF16 || m.cols % 32 != 0 || name.contains("_exps") || std::env::var_os("STRATA_NEMO_NOFP8").is_some() { return None; }
     if let Some((be, ..)) = crate::deepseek::mat::dev_info() && !GgmlType::MXFP8.gpu(be) { return None; }
+    repack_fp8_bytes(m.data)
+}
+
+/// `repack_fp8`'s bytes: the exact repack of `data` (BF16 rows, columns a multiple of 32), else nothing.
+fn repack_fp8_bytes(data: &[u8]) -> Option<Box<[u8]>> {
     const CHUNK: usize = 1 << 16;  // values a task: 128 KiB of BF16
-    let mut out = vec![0u8; m.data.len() / 64 * 33].into_boxed_slice();
-    m.data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| crate::quant::bf16_blocks_to_mxfp8(s, d)).then_some(out)
+    let mut out = vec![0u8; data.len() / 64 * 33].into_boxed_slice();
+    data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| crate::quant::bf16_blocks_to_mxfp8(s, d)).then_some(out)
 }
 
 /// Says once when RADV offers no transfer queue: a prompt that borrows the expert cache then copies and computes in turn.
@@ -2989,6 +2996,32 @@ mod tests {
         for n in [0, 1, 8, 24, 255, 256] {
             assert_eq!(top_experts(&p, &b, n), ids[..n]);
         }
+    }
+
+    #[test]
+    fn exact_fp8_repack_and_stored_mxfp8() {
+        use crate::quant::GgmlType::*;
+        let bf16 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|&x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect() };
+        let mut v = vec![1.0f32; 128];
+        for i in 0..128 { v[i] = if i % 4 == 2 { 0.9 } else { 1.0 }; }
+        let bytes = bf16(&v);  // two rows of 64 values
+        assert_eq!(bytes.len(), 256);
+        assert!(repack_fp8_bytes(&bytes).is_none(), "off the grid stays BF16");
+        let mut on_grid = vec![1.0f32; 64];
+        on_grid[3] = 0.5;
+        let q = repack_fp8_bytes(&bf16(&on_grid)).expect("exact grid");
+        assert_eq!(q.len(), 2 * 33);
+        let mut y = vec![0f32; 64];
+        crate::quant::dequant_row(MXFP8, &q, &mut y);
+        assert_eq!(y, on_grid);
+        let mut bad = vec![1.0f32; 128];
+        bad[5] = f32::NAN;
+        assert!(repack_fp8_bytes(&bf16(&bad)).is_none(), "a non-finite matrix stays BF16");
+        // A stored MXFP8 matrix is not repacked (nor treated as BF16): it is used as stored.
+        let stored = Mat { data: &q, ty: MXFP8, rows: 1, cols: 64, cpu: false, gpu: None, scale: 1.0 };
+        assert!(repack_fp8("blk.0.attn_q.weight", &stored).is_none());
+        assert!(MXFP8.gpu("vulkan") && !MXFP8.gpu("cuda") && !MXFP8.gpu("hip"));
+        assert!(!gpu_ok(MXFP8, "cuda", false) && !gpu_ok(MXFP8, "hip", false) && gpu_ok(MXFP8, "vulkan", false));
     }
 
     #[test]

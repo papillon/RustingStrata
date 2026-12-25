@@ -17,7 +17,8 @@ impl GgmlType {
         Some(match id {
             0 => F32, 1 => F16, 30 => BF16, 43 => F8E4M3, 41 => Q1_0, 42 => Q2_0, 142 => PQ2_0, 34 => TQ1_0, 35 => TQ2_0, 143 => PTQ1_0, 144 => TQ2T, 145 => TQK6, 146 => TQK7, 2 => Q4_0, 3 => Q4_1, 6 => Q5_0, 7 => Q5_1, 8 => Q8_0, 9 => Q8_1, 10 => Q2K, 11 => Q3K, 12 => Q4K, 13 => Q5K, 14 => Q6K, 15 => Q8K,
             16 => IQ2XXS, 17 => IQ2XS, 19 => IQ1S, 29 => IQ1M, 18 => IQ3XXS, 21 => IQ3S, 22 => IQ2S, 23 => IQ4XS, 20 => IQ4NL, 39 => MXFP4, 40 => NVFP4,
-            // Never in a file: the load-time repack of FP8-grid BF16 weights (`bf16_to_mxfp8_exact`) makes it.
+            // RustingStrata extension in GGUF files and at load: 33 bytes a block of 32 values (one E8M0 scale byte,
+            // then 32 E4M3 codes). Not ggml type 46 (Basalt's 132-byte blocks of 128 values).
             141 => MXFP8,
             _ => return None,
         })
@@ -711,7 +712,9 @@ pub(crate) fn unpack_mxfp4(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32))
 #[inline]
 pub fn e8m0_to_f32(e: u8) -> f32 { f32::from_bits(if e == 0 { 0x0040_0000 } else { (e as u32) << 23 }) }
 
-/// MXFP8 (OCP MX, E4M3 elements; never in a file): 32 values as an E8M0 scale byte, then 32 E4M3 bytes.
+/// MXFP8 (OCP MX, E4M3 elements; ggml type 141, a RustingStrata extension): 32 values as an E8M0 scale byte,
+/// then 32 E4M3 bytes. Read from converted GGUF files (tools/convert_nemochonk_mxfp8.py) and made at load by the
+/// exact repack of FP8-grid BF16 weights.
 fn mxfp8(b: &[u8], y: &mut [f32]) {
     let d = e8m0_to_f32(b[0]);
     for (v, &q) in y.iter_mut().zip(&b[1..33]) { *v = mxfp8_value(q, d); }
@@ -782,6 +785,51 @@ pub fn bf16_blocks_to_mxfp8(bf16: &[u8], out: &mut [u8]) -> bool {
     true
 }
 
+/// One non-negative value in E4M3's range to its E4M3FN code, round to nearest even, saturating at 448;
+/// the sign bit is left to the caller.
+#[inline]
+fn e4m3_code_rne(a: f32) -> u8 {
+    let bits = a.to_bits() & 0x7FFF_FFFF;
+    if bits > 0x43E0_0000 { return 0x7E; }  // above 448: saturate
+    if bits < 0x3C80_0000 {  // subnormal E4M3: steps of 2^-9, 8 is the first normal code (2^-6)
+        return ((a * 512.0).round_ties_even().min(8.0)) as u8;
+    }
+    let lsb = (bits >> 20) & 1;
+    (((bits - 0x3BF8_0001 + lsb) >> 20) as u8).min(0x7E)
+}
+
+/// The same blocks as `bf16_blocks_to_mxfp8`, rounded once to the nearest E4M3 code (ties to even, saturating at
+/// 448) under the smallest power-of-two scale per 32 values that brings the block's largest magnitude within 448
+/// (Basalt's `mxfp8_own`). An all-zero block gets scale byte 0 (2^-127), as Basalt's `mxfp8_own`; a negative value
+/// that rounds to zero becomes +0; false on a non-finite value (the matrix then stays BF16), with `out` then partly
+/// written. The loader itself no longer rounds weights: stored MXFP8 tensors come from the converter tool, this is
+/// the reference rounding used by the parity tests and tools/convert_nemochonk_mxfp8.py's own-scale mode.
+pub fn bf16_blocks_to_mxfp8_lossy(bf16: &[u8], out: &mut [u8]) -> bool {
+    debug_assert_eq!(bf16.len() / 64 * 33, out.len());
+    for (src, dst) in bf16.chunks_exact(64).zip(out.chunks_exact_mut(33)) {
+        let mut v = [0f32; 32];
+        for (x, b) in v.iter_mut().zip(src.chunks_exact(2)) { *x = bf16::from_le_bytes([b[0], b[1]]).to_f32(); }
+        let amax = v.iter().fold(0f32, |m, x| if x.abs() > m || x.is_nan() { x.abs() } else { m });
+        if !amax.is_finite() { return false; }
+        let k = if amax == 0.0 {
+            -127
+        } else {
+            let amax = amax as f64;
+            let mut k = (amax / 448.0).log2().ceil() as i32;
+            while amax > 448.0 * 2f64.powi(k) { k += 1; }
+            while k > -127 && amax <= 448.0 * 2f64.powi(k - 1) { k -= 1; }
+            k.clamp(-127, 127)
+        };
+        dst[0] = (k + 127) as u8;
+        let inv = 2f64.powi(-k);
+        for (q, &x) in dst[1..].iter_mut().zip(&v) {
+            let a = (x.abs() as f64 * inv) as f32;
+            let code = e4m3_code_rne(a);
+            *q = code | if code != 0 && x.is_sign_negative() { 0x80 } else { 0 };
+        }
+    }
+    true
+}
 /// NVFP4: 64 values as four sub-blocks of 16, each with a UE4M3 scale `d[s]`, then 32 bytes of E2M1 codes.
 fn nvfp4(b: &[u8], y: &mut [f32]) {
     unpack_nvfp4(b, |i, code, scale, offset| y[i] = affine_value(code, scale, offset));
@@ -957,6 +1005,86 @@ mod tests {
         let qg = bf16_to_mxfp8_exact(&bf16_bytes(&g), 32).unwrap();
         assert_eq!(qg[0], 128);
         assert_eq!(back(&qg, 32), g);
+    }
+
+    #[test]
+    fn mxfp8_lossy_rounds_once_to_nearest_even() {
+        let lossy = |v: &[f32]| {
+            let src = bf16_bytes(v);
+            let mut q = vec![0u8; src.len() / 64 * 33];
+            assert!(bf16_blocks_to_mxfp8_lossy(&src, &mut q));
+            q
+        };
+        // Scale: 480 is 240 * 2^1 (scale byte 128, codes 240 = 0x77 and -120 = 0xEF) and decodes back exactly.
+        let mut v = vec![0f32; 32];
+        v[0] = 480.0;
+        v[1] = -240.0;
+        let q = lossy(&v);
+        assert_eq!(q[0], 128);
+        assert_eq!(q[1], 0x77);
+        assert_eq!(q[2], 0xEF);
+        assert!(q[3..].iter().all(|&c| c == 0));
+        assert_eq!(back(&q, 32), v);
+        // Extrema and round-to-nearest-even: 448 is 0x7E (no 0x7F NaN code), 432 ties to the even mantissa (448,
+        // 0x7E), 430 rounds down to 416 (0x7D), 434 up to 448; subnormal ties to even, 0.5*2^-9 to +0.
+        let mut e = vec![0f32; 32];
+        e[0] = 448.0;
+        e[1] = -448.0;
+        e[2] = 432.0;
+        e[3] = 430.0;
+        e[4] = 434.0;
+        e[5] = 2f32.powi(-9) * 1.5;
+        e[6] = 2f32.powi(-9) * 2.5;
+        e[7] = 2f32.powi(-9) * 3.5;
+        e[8] = -2f32.powi(-10);
+        let q = lossy(&e);
+        assert_eq!(q[0], 127);
+        assert_eq!(&q[1..10], &[0x7E, 0xFE, 0x7E, 0x7D, 0x7E, 0x02, 0x02, 0x04, 0x00]);
+        // All-zero block: scale byte 0 (2^-127) and zero codes; a -0 next to a value becomes +0 (code 0).
+        let mut z = vec![0f32; 64];
+        z[33] = -0.0;
+        z[40] = 3.0;
+        let qz = lossy(&z);
+        assert_eq!(qz[0], 0);
+        assert!(qz[1..33].iter().all(|&c| c == 0));
+        assert_eq!(qz[33], 120);
+        assert_eq!(qz[42], 0x7C);  // value 8 of block 1: 384 * 2^-7 = 3.0
+        let mut b = vec![0f32; 32];
+        b[0] = 1.0;
+        b[1] = -0.0;
+        let qb = lossy(&b);
+        assert_eq!(qb[0], 119);
+        assert_eq!(qb[1], 0x78);  // 256 * 2^-8
+        assert_eq!(qb[2], 0x00);
+        // Tiny block: the scale byte clamps at 0 (2^-127), the values still round (BF16 min subnormal 2^-133 = 2^-6 * 2^-127).
+        let t = vec![2f32.powi(-133); 32];
+        let qt = lossy(&t);
+        assert_eq!(qt[0], 0);
+        assert!(qt[1..33].iter().all(|&c| c == 0x08));
+        assert_eq!(back(&qt, 32), t);
+        // On the exact grid the lossy pass decodes to the same values as the exact one (only -0's code differs).
+        let mut r = 0x2545F4914F6CDD1Du64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r };
+        let mut g = vec![0f32; 64];
+        for (k, blk) in g.chunks_exact_mut(32).enumerate() {
+            let p = (rnd() % 20) as i32 - 10 + k as i32;
+            for x in blk.iter_mut() {
+                let c = (rnd() % 255) as u8;
+                *x = f8_e4m3_to_f32(if c & 0x7F == 0x7F { 0x7E } else { c }) * 2f32.powi(p);
+            }
+        }
+        let src = bf16_bytes(&g);
+        let qe = bf16_to_mxfp8_exact(&src, 64).unwrap();
+        let mut ql = vec![0u8; src.len() / 64 * 33];
+        assert!(bf16_blocks_to_mxfp8_lossy(&src, &mut ql));
+        assert_eq!(back(&ql, 64), back(&qe, 64));
+        // Non-finite values fail (the matrix stays BF16), with the output partly written.
+        let mut bad = vec![1f32; 32];
+        bad[9] = f32::NAN;
+        let mut qb = vec![0u8; 33];
+        assert!(!bf16_blocks_to_mxfp8_lossy(&bf16_bytes(&bad), &mut qb));
+        bad[9] = f32::INFINITY;
+        assert!(!bf16_blocks_to_mxfp8_lossy(&bf16_bytes(&bad), &mut qb));
     }
 
     #[test]

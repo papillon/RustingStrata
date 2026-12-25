@@ -343,7 +343,7 @@ mod tests {
         // Kernels a device without cooperative matrices runs (the V100): `gemm_raw` picks the _dp ones.
         let v100 = ["gemm_f_dp", "gemmi_dp", "gemv_q", "gemv_f", "gemv_f8", "moe_gemv_q", "moe_gemv_f", "dequant"];
         let mut worst_v100 = (0u32, String::new(), Vec::new());
-        // All ids `from_u32` knows, up to the in-memory MXFP8 (141) and the trellis types (143 to 146).
+        // All ids `from_u32` knows, up to the RustingStrata MXFP8 (141) and the trellis types (143 to 146).
         let mut seen = vec![];
         for id in 0..256u32 {
             let Ok(ty) = GgmlType::from_u32(id) else { continue };

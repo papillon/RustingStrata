@@ -3387,6 +3387,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if let Some(o) = &mut out { o.flush()?; }
             println!("\nPPL = {:.4} over {n_chunk} chunks of {n} tokens ({count} scored)", (nll / count as f64).exp());
+            if nemo.is_some() && let Some((_, slots, _)) = rusting_strata::deepseek::mat::dev_info() {
+                say!("nemochonk: {slots} resident expert slots after perplexity");
+            }
             if let Some(run) = &mut r { run.finish()?; }
         }
         Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, mut engine } => {

@@ -168,6 +168,7 @@ fn f16_and_q2_0_blocks() {
 fn nvfp4_and_f8_e4m3_blocks() {
     assert_eq!(GgmlType::from_u32(40).unwrap(), GgmlType::NVFP4);
     assert_eq!(GgmlType::from_u32(43).unwrap(), GgmlType::F8E4M3);
+    assert_eq!(GgmlType::from_u32(141).unwrap(), GgmlType::MXFP8);
     assert_eq!(GgmlType::NVFP4.row_bytes(64), 36);
     assert_eq!(GgmlType::F8E4M3.row_bytes(8), 8);
     assert!(!GgmlType::NVFP4.float_x() && GgmlType::F8E4M3.float_x());

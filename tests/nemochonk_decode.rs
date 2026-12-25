@@ -1,0 +1,351 @@
+//! NemoChonk's decode on the card on synthetic GGUFs built in memory: stored MXFP8 tensors, MXFP4 experts over an address
+//! table and with the experts chosen on the card (`STRATA_NEMO_DEVROUTE`), the MTP draft block on the host and on the
+//! card, and a checkpoint with drafts. The prompt path has its tests in `nemochonk_forward.rs`.
+//! The tests set process-wide environment variables: run them one at a time.
+use rusting_strata::gguf::Gguf;
+use rusting_strata::nemochonk::forward::NemoModel;
+use std::io::Write;
+
+const N: usize = 256;
+const VOCAB: usize = 96;
+/// Recurrent layers: heads, state width, value width (the shapes the loader insists on).
+const NH_GDP: usize = 2;
+const DK: usize = 128;
+const DV: usize = 64;
+/// Attention: query heads of `HD` on one K/V head; indexer heads of `ID`, top-k.
+const NH: usize = 16;
+const HD: usize = 64;
+const IH: usize = 4;
+const ID: usize = 128;
+const TOP: usize = 2048;
+/// Experts, used a token, expert width, latent width; the dense FFN width.
+const NE: usize = 8;
+const NUSED: usize = 2;
+const NFE: usize = 128;
+const LAT: usize = 64;
+const NF: usize = 512;
+
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// The routed experts' weight type of the synthetic models.
+#[derive(Clone, Copy, PartialEq)]
+enum Exps { F32, Mxfp4, Iq2Xxs }
+
+/// The same model with MXFP4 routed experts (`nemo_experts_1_f8`'s weight type).
+fn build_mxfp4(path: &std::path::Path) { build_impl(path, 7, Exps::Mxfp4, NE, NUSED, LAT, NFE, 0, false) }
+
+/// MXFP4 experts with the real NemoChonk shapes: latent 768, expert width 1024, 12 experts, 10 picks.
+fn build_mxfp4_wide(path: &std::path::Path) { build_impl(path, 7, Exps::Mxfp4, 12, 10, 768, 1024, 0, false) }
+
+/// A small model whose target matrices are stored MXFP8 (mode 1, type 141) or BF16 holding the same dequantized values
+/// (mode 2, repacked at load by the exact grid check).
+fn build_mx8(path: &std::path::Path, mode: u8) { build_impl(path, 7, Exps::F32, NE, NUSED, LAT, NFE, mode, false) }
+
+/// The MXFP4 model with a fifth block after the trunk as its MTP draft block (`nextn_predict_layers = 1`).
+fn build_mtp(path: &std::path::Path) { build_impl(path, 7, Exps::Mxfp4, NE, NUSED, LAT, NFE, 0, true) }
+
+fn mx8_target(name: &str) -> bool {
+    if name == "output.weight" { return true; }
+    let Some(stem) = name.strip_prefix("blk.").and_then(|r| r.split_once('.').map(|x| x.1)) else { return false };
+    matches!(stem, "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_gate.weight" | "attn_output.weight"
+        | "indexer.attn_q_b.weight" | "ffn_up_shexp.weight" | "ffn_down_shexp.weight" | "ffn_up.weight" | "ffn_down.weight")
+}
+
+/// Target bytes for `mode` 1 (stored MXFP8) or 2 (BF16 of the same dequantized values): (type, bytes).
+fn mx8_bytes(vals: &[f32], dims: &[u64], mode: u8) -> (u32, Vec<u8>) {
+    let bf: Vec<u8> = vals.iter().flat_map(|&v| half::bf16::from_f32(v).to_le_bytes()).collect();
+    let mut q = vec![0u8; bf.len() / 64 * 33];
+    assert!(rusting_strata::quant::bf16_blocks_to_mxfp8_lossy(&bf, &mut q), "target row width");
+    if mode == 1 { return (141, q); }
+    let (cols, rows) = (dims[0] as usize, vals.len() / dims[0] as usize);
+    let rb = cols / 32 * 33;
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    let mut row = vec![0f32; cols];
+    for r in 0..rows {
+        rusting_strata::quant::dequant_row(rusting_strata::quant::GgmlType::MXFP8, &q[r * rb..(r + 1) * rb], &mut row);
+        for &v in &row { out.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes()); }
+    }
+    (30, out)
+}
+
+/// IQ2_XXS bytes of `vals`: per 256-value block the f16 scale from the values' RMS, then 64 random bytes (grid
+/// indexes, sign bits and per-sub-block scales; every grid point is finite).
+fn iq2xxs(vals: &[f32]) -> Vec<u8> {
+    let rms = (vals.iter().map(|v| v * v).sum::<f32>() / vals.len() as f32).sqrt().max(1e-2);
+    let d = half::f16::from_f32(rms / 32.0).to_le_bytes();
+    let mut s = 0x9e3779b97f4a7c15u64;
+    (0..vals.len() / 256).flat_map(|_| {
+        let mut b = [0u8; 66];
+        b[0..2].copy_from_slice(&d);
+        for x in &mut b[2..] { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *x = s as u8; }
+        b
+    }).collect()
+}
+
+/// MXFP4 bytes of `vals`: per 32-value block the E8M0 exponent `e`, then 16 bytes with codes j (low) and j + 16 (high)
+/// of the E2M1 grid times 2^(e - 127).
+fn mxfp4(vals: &[f32]) -> Vec<u8> {
+    let grid = [0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let mut out = Vec::with_capacity(vals.len() / 32 * 17);
+    for blk in vals.chunks_exact(32) {
+        let mx = blk.iter().fold(0f32, |m, &v| m.max(v.abs()));
+        let e = (if mx == 0.0 { 0 } else { (mx / 6.0).log2().ceil() as i32 + 127 }).clamp(1, 254) as u32;
+        let d = 2f32.powi(e as i32 - 127);
+        out.push(e as u8);
+        let mut b = [0u8; 16];
+        for (i, &v) in blk.iter().enumerate() {
+            let a = (v.abs() / d).min(6.0);
+            let mut best = 0usize;
+            for j in 1..8 { if (grid[j] - a).abs() < (grid[best] - a).abs() { best = j; } }
+            let code = best as u8 | if v < 0.0 { 8 } else { 0 };
+            if i < 16 { b[i] |= code; } else { b[i - 16] |= code << 4; }
+        }
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+fn build_impl(path: &std::path::Path, seed0: u64, exps: Exps, ne: usize, nused: usize, lat: usize, nfe: usize, mx8_mode: u8, mtp: bool) {
+    let (mut kv, mut n_kv) = (Vec::new(), 0u64);
+    let mut key = |buf: &mut Vec<u8>, k: &str, ty: u32| { write_str(buf, &format!("nemochonk.{k}")); buf.extend_from_slice(&ty.to_le_bytes()); n_kv += 1; };
+    let n_block = 4 + mtp as usize;
+    write_str(&mut kv, "general.architecture");
+    kv.extend_from_slice(&8u32.to_le_bytes());
+    write_str(&mut kv, "nemochonk");
+    let mut n_kv0 = 1u64;
+    for (k, v) in [("block_count", n_block as u32), ("context_length", 32768), ("embedding_length", N as u32), ("attention.head_count", NH as u32),
+                   ("attention.key_length", HD as u32), ("expert_count", ne as u32), ("expert_used_count", nused as u32),
+                   ("expert_shared_count", 1), ("expert_gating_func", 2), ("expert_weights_norm", 1), ("moe_latent_size", lat as u32),
+                   ("attention.indexer.head_count", IH as u32), ("attention.indexer.key_length", ID as u32), ("attention.indexer.top_k", TOP as u32),
+                   ("ssm.group_count", NH_GDP as u32), ("ssm.state_size", DK as u32), ("ssm.inner_size", (NH_GDP * DV) as u32),
+                   ("ssm.conv_kernel", 4), ("ssm.time_step_rank", NH_GDP as u32), ("hyper_connection.count", 3)] {
+        key(&mut kv, k, 4);
+        kv.extend_from_slice(&v.to_le_bytes());
+    }
+    if mtp {
+        key(&mut kv, "nextn_predict_layers", 4);
+        kv.extend_from_slice(&1u32.to_le_bytes());
+    }
+    for (k, v) in [("attention.layer_norm_rms_epsilon", 1e-5f32), ("attention.layer_norm_epsilon", 1e-6), ("expert_weights_scale", 2.5)] {
+        key(&mut kv, k, 6);
+        kv.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut kv_layers = vec![0u32, 1, 0, 1];
+    let mut ff_layers = vec![NF as u32, 0, 0, 0];
+    let mut fe_layers = vec![0u32, nfe as u32, nfe as u32, nfe as u32];
+    if mtp { kv_layers.push(1); ff_layers.push(0); fe_layers.push(nfe as u32); }
+    for (k, v) in [("attention.head_count_kv", kv_layers), ("feed_forward_length", ff_layers), ("expert_feed_forward_length", fe_layers)] {
+        key(&mut kv, k, 9);
+        kv.extend_from_slice(&(n_block as u32).to_le_bytes());
+        kv.extend_from_slice(&(n_block as u64).to_le_bytes());
+        for x in v { kv.extend_from_slice(&x.to_le_bytes()); }
+    }
+    key(&mut kv, "router_bias_space", 8);
+    write_str(&mut kv, "score");
+    n_kv0 += n_kv;
+
+    let mut tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    let mut seed = seed0;
+    // Uniform values of `scale` around `bias`.
+    let mut t = |name: String, dims: &[usize], scale: f32, bias: f32| {
+        let len: usize = dims.iter().product();
+        let vals = (0..len).map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            bias + scale * ((seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0)
+        }).collect();
+        tensors.push((name, dims.iter().map(|&d| d as u64).collect(), vals));
+    };
+    let w = |fan_in: usize| 1.7 / (fan_in as f32).sqrt();
+    t("token_embd.weight".into(), &[N, VOCAB], 1.0, 0.0);
+    t("output_norm.weight".into(), &[N], 0.1, 1.0);
+    t("output.weight".into(), &[N, VOCAB], w(N), 0.0);
+    t("hc_head_read.weight".into(), &[3], 1.0, 0.0);
+    for il in 0..n_block {
+        let b = |n: &str| format!("blk.{il}.{n}");
+        let draft = il == 4;
+        t(b("attn_norm.weight"), &[N], 0.1, 1.0);
+        t(b("ffn_norm.weight"), &[N], 0.1, 1.0);
+        if !draft {
+            for site in ["attn", "ffn"] {
+                t(b(&format!("hc_{site}_read.weight")), &[3], 1.0, 0.0);
+                t(b(&format!("hc_{site}_write.weight")), &[3], 1.0, 0.0);
+                t(b(&format!("hc_{site}_mix.weight")), &[3, 3], 0.5, 0.3);
+            }
+        }
+        if draft || il % 2 == 1 {
+            t(b("attn_q.weight"), &[N, NH * HD], w(N), 0.0);
+            t(b("attn_k.weight"), &[N, HD], w(N), 0.0);
+            t(b("attn_v.weight"), &[N, HD], w(N), 0.0);
+            t(b("attn_output.weight"), &[NH * HD, N], w(NH * HD), 0.0);
+            t(b("indexer.attn_k.weight"), &[N, ID], w(N), 0.0);
+            t(b("indexer.attn_q_b.weight"), &[N, IH * ID], w(N), 0.0);
+            t(b("indexer.proj.weight"), &[N, IH], w(N), 0.0);
+            t(b("indexer.q_norm.weight"), &[N], 0.1, 1.0);
+            t(b("indexer.q_norm.bias"), &[N], 0.1, 0.0);
+            t(b("indexer.k_norm.weight"), &[ID], 0.1, 1.0);
+            t(b("indexer.k_norm.bias"), &[ID], 0.1, 0.0);
+        } else {
+            // Block 2's q and k projections are so small that the conv's q and k have a norm of about 1e-3.
+            let qk = if il == 2 { 1e-5 } else { w(N) };
+            let ch = NH_GDP * (DK + 3 * (DK + DV));
+            t(b("attn_q.weight"), &[N, NH_GDP * DK], qk, 0.0);
+            t(b("attn_k.weight"), &[N, 3 * NH_GDP * DK], qk, 0.0);
+            t(b("attn_v.weight"), &[N, 3 * NH_GDP * DV], w(N), 0.0);
+            t(b("attn_gate.weight"), &[N, NH_GDP * DV], w(N), 0.0);
+            t(b("attn_output.weight"), &[NH_GDP * DV, N], w(NH_GDP * DV), 0.0);
+            t(b("ssm_alpha.weight"), &[N, NH_GDP], w(N), 0.0);
+            t(b("ssm_beta.weight"), &[N, 3 * NH_GDP], w(N), 0.0);
+            t(b("ssm_conv1d.weight"), &[4, ch], 0.5, 0.0);
+            t(b("ssm_a.weight"), &[NH_GDP], 0.3, -1.0);
+            t(b("ssm_dt.bias"), &[NH_GDP], 0.5, -2.0);
+            t(b("ssm_norm.weight"), &[NH_GDP * DV], 0.1, 1.0);
+        }
+        if il == 0 {
+            t(b("ffn_up.weight"), &[N, NF], w(N), 0.0);
+            t(b("ffn_down.weight"), &[NF, N], w(NF), 0.0);
+        } else {
+            if !draft { t(b("hc_moe_read.weight"), &[3], 1.0, 0.0); }
+            t(b("ffn_pre_exp_norm.weight"), &[N], 0.1, 1.0);
+            t(b("ffn_gate_inp.weight"), &[N, ne], 3.0 * w(N), 0.0);
+            t(b("exp_probs_b.bias"), &[ne], 0.05, 0.0);
+            t(b("ffn_latent_down.weight"), &[N, lat], w(N), 0.0);
+            t(b("ffn_latent_up.weight"), &[lat, N], w(lat), 0.0);
+            t(b("ffn_routed_norm.weight"), &[lat], 0.1, 1.0);
+            t(b("ffn_up_exps.weight"), &[lat, nfe, ne], w(lat), 0.0);
+            t(b("ffn_down_exps.weight"), &[nfe, lat, ne], w(nfe), 0.0);
+            t(b("ffn_up_shexp.weight"), &[N, nfe], w(N), 0.0);
+            t(b("ffn_down_shexp.weight"), &[nfe, N], w(nfe), 0.0);
+        }
+    }
+    if mtp {
+        let b = |n: &str| format!("blk.4.{n}");
+        t(b("nextn.eh_proj.weight"), &[2 * N, N], w(2 * N), 0.0);
+        t(b("nextn.enorm.weight"), &[N], 0.1, 1.0);
+        t(b("nextn.hnorm.weight"), &[N], 0.1, 1.0);
+        t(b("nextn.shared_head_norm.weight"), &[N], 0.1, 1.0);
+    }
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&n_kv0.to_le_bytes());
+    hdr.extend_from_slice(&kv);
+    let mut data = Vec::new();
+    for (name, dims, vals) in &tensors {
+        data.resize(data.len().next_multiple_of(32), 0);
+        write_str(&mut hdr, name);
+        hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims { hdr.extend_from_slice(&d.to_le_bytes()); }
+        let is_exps = name.contains("_exps");
+        let target8 = mx8_mode != 0 && !is_exps && mx8_target(name);
+        let (ty, raw): (u32, Vec<u8>) = if exps == Exps::Iq2Xxs && is_exps {
+            (16, iq2xxs(vals))
+        } else if exps == Exps::Mxfp4 && is_exps {
+            (39, mxfp4(vals))
+        } else if target8 {
+            mx8_bytes(vals, dims, mx8_mode)
+        } else {
+            (0, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+        };
+        hdr.extend_from_slice(&ty.to_le_bytes());
+        hdr.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        data.extend_from_slice(&raw);
+    }
+    hdr.resize(hdr.len().next_multiple_of(32), 0);
+    let mut f = std::fs::File::create(path).unwrap();
+    f.write_all(&hdr).unwrap();
+    f.write_all(&data).unwrap();
+}
+
+/// The tests set process-wide environment variables: run them one at a time.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn toks(n: usize, seed: usize) -> Vec<u32> { (0..n).map(|i| ((i * 37 + seed * 11 + i / 7) % VOCAB) as u32).collect() }
+
+/// Stored MXFP8 tensors (type 141) load and run on the CPU and on Vulkan; the same dequantized values stored as BF16
+/// and repacked at load by the exact grid check must produce bit-identical logits. The CPU run is a child process, so
+/// it opens no GPU path in this binary.
+#[test]
+fn stored_mxfp8_loads_on_cpu_and_vulkan() {
+    if std::env::var_os("NEMO_TEST_CPU_MXFP8").is_some() {
+        // SAFETY: this child process sets these before any model or GPU path opens.
+        unsafe {
+            std::env::set_var("STRATA_DS_GPU", "0");
+            std::env::remove_var("STRATA_DS_BACKEND");
+            std::env::remove_var("STRATA_NEMO_NOFP8");
+            std::env::remove_var("STRATA_NEMO_DEVROUTE");
+            std::env::remove_var("STRATA_NEMO_EARLYMOE");
+        }
+        let dir = std::env::temp_dir().join(format!("strata_nemochonk_mx8_cpu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ps, pr) = (dir.join("stored.gguf"), dir.join("ref.gguf"));
+        build_mx8(&ps, 1);
+        build_mx8(&pr, 2);
+        let gs = Gguf::open(&ps).unwrap();
+        let gr = Gguf::open(&pr).unwrap();
+        assert_eq!(gs.tensors["output.weight"].ty, 141);
+        assert_eq!(gs.tensors["blk.0.attn_q.weight"].ty, 141);
+        assert_eq!(gr.tensors["output.weight"].ty, 30);
+        assert_eq!(gs.tensors["output.weight"].dims, gr.tensors["output.weight"].dims);
+        let mut ms = NemoModel::new(&gs).unwrap();
+        let mut mr = NemoModel::new(&gr).unwrap();
+        assert!(rusting_strata::deepseek::mat::dev_info().is_none());
+        ms.reset(); mr.reset();
+        let a = ms.prefill(&toks(2300, 5)).unwrap();
+        let b = mr.prefill(&toks(2300, 5)).unwrap();
+        let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("stored MXFP8 CPU prefill: {diff} of {} logits differ, max {max:e}", a.len());
+        assert_eq!(diff, 0, "stored MXFP8 CPU prefill differs from the load-time repack");
+        let (a, b) = (ms.step(11).unwrap(), mr.step(11).unwrap());
+        assert_eq!(a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count(), 0, "stored MXFP8 CPU decode differs");
+        eprintln!("stored MXFP8 CPU matches the load-time repack");
+        drop(ms); drop(mr); drop(gs); drop(gr);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "stored_mxfp8_loads_on_cpu_and_vulkan", "--nocapture"])
+        .env("NEMO_TEST_CPU_MXFP8", "1").env("STRATA_DS_GPU", "0").env_remove("STRATA_DS_BACKEND")
+        .output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    eprintln!("{err}");
+    assert!(out.status.success() && err.contains("stored MXFP8 CPU matches the load-time repack"), "the CPU stored-MXFP8 run failed");
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    // SAFETY: before the GPU path opens in this process, ENV_LOCK held.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::remove_var("STRATA_NEMO_NOFP8");
+        std::env::remove_var("STRATA_NEMO_DEVROUTE");
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_mx8_gpu_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (ps, pr) = (dir.join("stored.gguf"), dir.join("ref.gguf"));
+    build_mx8(&ps, 1);
+    build_mx8(&pr, 2);
+    let gs = Gguf::open(&ps).unwrap();
+    let gr = Gguf::open(&pr).unwrap();
+    assert_eq!(gs.tensors["output.weight"].ty, 141);
+    let mut ms = NemoModel::new(&gs).unwrap();
+    let mut mr = NemoModel::new(&gr).unwrap();
+    ms.reset(); mr.reset();
+    let a = ms.prefill(&toks(2300, 5)).unwrap();
+    let b = mr.prefill(&toks(2300, 5)).unwrap();
+    let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    eprintln!("stored MXFP8 Vulkan prefill: {diff} of {} logits differ, max {max:e}", a.len());
+    assert_eq!(diff, 0, "stored MXFP8 Vulkan prefill differs from the load-time repack");
+    let (a, b) = (ms.step(11).unwrap(), mr.step(11).unwrap());
+    assert_eq!(a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count(), 0, "stored MXFP8 Vulkan decode differs");
+    let fell = rusting_strata::nemochonk::forward::cpu_fallbacks();
+    assert!(fell.is_empty(), "stored MXFP8 Vulkan prefill ran {fell:?} on the CPU");
+    eprintln!("stored MXFP8 Vulkan matches the load-time repack");
+    drop(ms); drop(mr); drop(gs); drop(gr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
