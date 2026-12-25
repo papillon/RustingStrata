@@ -923,7 +923,10 @@ impl Engine {
         // NemoChonk's rows on the card grow with the tokens a session holds, not with the trained context (1M tokens,
         // 15 GB of reserve): `--ctx` when given, else at most 65536 tokens.
         let ctx_vk = if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) == 0 { ctx.min(1 << 16) } else { ctx };
-        if arch == rusting_strata::nemochonk::ARCH { rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk)); }
+        if arch == rusting_strata::nemochonk::ARCH {
+            rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk));
+            rusting_strata::nemochonk::forward::set_mtp_file(self.mtp_model.as_deref());
+        }
         let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
@@ -1397,6 +1400,12 @@ impl Engine {
             if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
                 say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
             }
+            return;
+        }
+        // NemoChonk drafts with the block of `--mtp-model`, or with the file's own on request (`STRATA_NEMO_MTP`).
+        if arch == rusting_strata::nemochonk::ARCH {
+            if self.mtp_model.is_none() && self.mtp.is_some_and(|n| n > 0) { say!("warning: '{arch}' takes its MTP block from --mtp-model, or from its own file with STRATA_NEMO_MTP=1: --mtp is ignored"); }
+            if self.draft_model.is_some() || self.spec_type != "none" { say!("warning: '{arch}' models draft only with the MTP block: --draft-model and --spec-type are ignored"); }
             return;
         }
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
