@@ -2452,6 +2452,166 @@ impl Backend for Gpu {
 mod tests {
     use super::*;
 
+    /// The `sparse_probe` of the Vulkan backend with HIP's virtual memory calls: an address range reserved once,
+    /// memory mapped under it in portions, the end unmapped and released, mapped again?
+    /// `cargo test --release --lib vmm_probe -- --ignored --nocapture`. Fills the card for a few seconds.
+    #[test]
+    #[ignore]
+    fn vmm_probe() {
+        use crate::vulkan::{card_vram_used, evicted_vram};
+        use std::time::{Duration, Instant};
+        type P = *mut c_void;
+        #[repr(C)] struct Location { ty: i32, id: i32 }
+        #[repr(C)] struct Prop { ty: i32, handle: i32, loc: Location, meta: P, compression: u8, rdma: u8, usage: u16 }
+        #[repr(C)] struct Access { loc: Location, flags: i32 }
+        let g = match Gpu::new(0) { Ok(g) => g, Err(e) => { eprintln!("skipping: HIP unavailable: {e:#}"); return } };
+        let be: &dyn Backend = &g;
+        // The calls are resolved for this test only, from the library the backend has loaded.
+        macro_rules! sym { ($n:literal, $t:ty) => { match unsafe { g.hip.probe_sym::<$t>($n) } { Some(f) => f, None => { eprintln!("the HIP library has no {}", $n); return } } } }
+        let granularity = sym!("hipMemGetAllocationGranularity", unsafe extern "C" fn(*mut usize, *const Prop, i32) -> i32);
+        let reserve = sym!("hipMemAddressReserve", unsafe extern "C" fn(*mut P, usize, usize, P, u64) -> i32);
+        let address_free = sym!("hipMemAddressFree", unsafe extern "C" fn(P, usize) -> i32);
+        let create = sym!("hipMemCreate", unsafe extern "C" fn(*mut P, usize, *const Prop, u64) -> i32);
+        let release = sym!("hipMemRelease", unsafe extern "C" fn(P) -> i32);
+        let map = sym!("hipMemMap", unsafe extern "C" fn(P, usize, usize, P, u64) -> i32);
+        let unmap = sym!("hipMemUnmap", unsafe extern "C" fn(P, usize) -> i32);
+        let set_access = sym!("hipMemSetAccess", unsafe extern "C" fn(P, usize, *const Access, usize) -> i32);
+        let mib = |b: u64| b >> 20;
+        let gtt = || std::fs::read_dir("/sys/class/drm").ok().into_iter().flatten().flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path().join("device/mem_info_gtt_used")).ok()?.trim().parse::<u64>().ok()).max().unwrap_or(0);
+        let state = || format!("card used {} MiB, system memory of the card {} MiB, outside {} MiB", mib(card_vram_used()), mib(gtt()), mib(evicted_vram().unwrap_or(0)));
+        // Until the card's count has fallen to `to` (within 64 MiB), at most 5 s; the time it took.
+        let fall = |to: u64| { let t = Instant::now(); while card_vram_used() > to + (64 << 20) && t.elapsed().as_secs() < 5 { std::thread::sleep(Duration::from_millis(1)); } t.elapsed().as_millis() };
+        let prop = Prop { ty: 1, handle: 0, loc: Location { ty: 1, id: 0 }, meta: std::ptr::null_mut(), compression: 0, rdma: 0, usage: 0 }; // pinned, on device 0
+        let (mut min, mut rec) = (0usize, 0usize);
+        g.hip.check(unsafe { granularity(&mut min, &prop, 0) }, "hipMemGetAllocationGranularity").unwrap();
+        g.hip.check(unsafe { granularity(&mut rec, &prop, 1) }, "hipMemGetAllocationGranularity").unwrap();
+        // 1. The address range.
+        let reserve_range = |n: u64| -> anyhow::Result<u64> { let mut p: P = std::ptr::null_mut(); g.hip.check(unsafe { reserve(&mut p, n as usize, 0, std::ptr::null_mut(), 0) }, "hipMemAddressReserve")?; Ok(p as u64) };
+        for gib in [64u64, 256] {
+            match reserve_range(gib << 30) { Ok(a) => { eprintln!("1. a range of {gib} GiB can be reserved; freed again: {}", g.hip.err(unsafe { address_free(a as P, (gib << 30) as usize) })) } Err(e) => eprintln!("1. a range of {gib} GiB: {e:#}") }
+        }
+        let start = card_vram_used();
+        let total = 12u64 << 30;
+        let t = Instant::now();
+        let addr = reserve_range(total).expect("a range of 12 GiB");
+        eprintln!("1. 12 GiB reserved in {:.2} ms: address {addr:#x}, granularity {} KiB, recommended {} KiB; {}", t.elapsed().as_secs_f64() * 1e3, min >> 10, rec >> 10, state());
+        let take = |n: u64| -> anyhow::Result<P> { let mut h: P = std::ptr::null_mut(); g.hip.check(unsafe { create(&mut h, n as usize, &prop, 0) }, "hipMemCreate")?; Ok(h) };
+        let bind = |at: u64, n: u64, h: P| -> anyhow::Result<()> {
+            g.hip.check(unsafe { map(at as P, n as usize, 0, h, 0) }, "hipMemMap")?;
+            let a = Access { loc: Location { ty: 1, id: 0 }, flags: 3 };
+            g.hip.check(unsafe { set_access(at as P, n as usize, &a, 1) }, "hipMemSetAccess")
+        };
+        let unbind = |at: u64, n: u64| g.hip.check(unsafe { unmap(at as P, n as usize) }, "hipMemUnmap");
+        let give = |h: P| g.hip.check(unsafe { release(h) }, "hipMemRelease");
+        let portion = 256u64 << 20;
+        let mut mems: Vec<P> = vec![];
+        let t = Instant::now();
+        for i in 0..20u64 { let h = take(portion).unwrap(); bind(addr + i * portion, portion, h).unwrap(); mems.push(h); }
+        eprintln!("1. 20 portions of 256 MiB mapped in {:.1} ms: {}", t.elapsed().as_secs_f64() * 1e3, state());
+        // 2. Copies and a kernel on the mapped part. A copy over a boundary may be refused where the kernel is not, so
+        // the kernel is also checked with copies that stay inside one portion.
+        let n = 1usize << 20; // floats
+        let view = |at: u64, n: usize| Buf::new(addr + at, n, ());
+        let ones = g.alloc(4 * n).unwrap();
+        be.put(&vec![1.0f32; n], &ones, 0).unwrap();
+        let pat = |seed: u32| -> Vec<f32> { (0..n as u32).map(|i| ((i.wrapping_mul(2654435761).wrapping_add(seed)) >> 8) as f32).collect() };
+        let half = 2 * n as u64;
+        let put = |off: u64, p: &[f32], whole: bool| -> anyhow::Result<()> {
+            if whole { be.put(p, &view(off, 4 * n), 0) } else { be.put(&p[..n / 2], &view(off, 2 * n), 0)?; be.put(&p[n / 2..], &view(off + half, 2 * n), 0) }
+        };
+        let get = |off: u64, whole: bool| -> anyhow::Result<Vec<f32>> {
+            if whole { be.get(&view(off, 4 * n), 0, n) } else { let mut v: Vec<f32> = be.get(&view(off, 2 * n), 0, n / 2)?; v.extend(be.get::<f32>(&view(off + half, 2 * n), 0, n / 2)?); Ok(v) }
+        };
+        let run = |off: u64, seed: u32, whole: bool| -> anyhow::Result<usize> {
+            let p = pat(seed);
+            put(off, &p, whole)?;
+            be.add(addr + off, ones.addr(), n)?;
+            be.sync()?;
+            Ok(p.iter().zip(get(off, whole)?).filter(|(a, b)| **a + 1.0 != *b).count())
+        };
+        let spots = [("at the start", 0u64, 1u32), ("across a portion boundary", portion - half, 2), ("across 4 GiB", (4u64 << 30) - half, 3), ("above 4 GiB", 9u64 << 29, 4)];
+        for (what, off, seed) in spots {
+            for whole in [true, false] {
+                let how = if whole { "one copy" } else { "two copies" };
+                match run(off, seed, whole) { Ok(bad) => eprintln!("2. {what} (offset {} MiB), {how} each way and the kernel: {bad} of {n} values wrong", mib(off)), Err(e) => eprintln!("2. {what} (offset {} MiB), {how} each way: {e:#}", mib(off)) }
+            }
+        }
+        match be.memset(&view(portion + portion / 2, portion as usize)).and_then(|_| be.sync()) {
+            Ok(()) => eprintln!("2. a memset over a portion boundary: {} of {n} values not zero", get(2 * portion - half, false).unwrap().iter().filter(|x| **x != 0.0).count()),
+            Err(e) => eprintln!("2. a memset over a portion boundary: {e:#}"),
+        }
+        // 3. The end goes back: 12 portions (3 GiB) from 2 GiB on.
+        be.sync().unwrap();
+        let before = card_vram_used();
+        let t = Instant::now();
+        for i in 8..20u64 { unbind(addr + i * portion, portion).unwrap(); }
+        let (unbound_ms, unbound) = (t.elapsed().as_secs_f64() * 1e3, card_vram_used());
+        let t = Instant::now();
+        for h in mems.drain(8..) { give(h).unwrap(); }
+        let (ms, at_once) = (t.elapsed().as_secs_f64() * 1e3, card_vram_used());
+        let waited = fall(before - (3 << 30));
+        eprintln!("3. 12 portions unmapped in {unbound_ms:.1} ms, released in {ms:.1} ms: card used {} MiB before, {} MiB unmapped, {} MiB released, {} MiB {waited} ms later", mib(before), mib(unbound), mib(at_once), mib(card_vram_used()));
+        {
+            let (a, b) = (g.alloc(160 << 20).unwrap(), g.alloc(1 << 30).unwrap());
+            be.memset(&a).and_then(|_| be.memset(&b)).and_then(|_| be.sync()).unwrap();
+            eprintln!("3. a buffer of 160 MiB and one of 1 GiB after that: {}", state());
+        }
+        // 4. Mapped again.
+        let t = Instant::now();
+        for i in 8..20u64 { let h = take(portion).unwrap(); bind(addr + i * portion, portion, h).unwrap(); mems.push(h); }
+        eprintln!("4. 12 portions mapped again in {:.1} ms: {}", t.elapsed().as_secs_f64() * 1e3, state());
+        for (what, off, seed) in &spots[..2] {
+            match get(*off, false) { Ok(v) => eprintln!("4. {what}: {} of {n} values kept", pat(*seed).iter().zip(v).filter(|(a, b)| **a + 1.0 == *b).count()), Err(e) => eprintln!("4. {what}: {e:#}") }
+        }
+        match run((4u64 << 30) - half, 9, false) { Ok(bad) => eprintln!("4. the part mapped again takes copies and the kernel: {bad} of {n} values wrong"), Err(e) => eprintln!("4. the part mapped again: {e:#}") }
+        // 6. What a portion costs, in the range above 6 GiB.
+        be.sync().unwrap();
+        for (p, count) in [(2u64 << 20, 64u64), (64 << 20, 32), (256 << 20, 20)] {
+            let (base, mut s) = (addr + (6u64 << 30), [0f64; 4]);
+            let mut timed = |k: usize, f: &mut dyn FnMut()| { let t = Instant::now(); f(); s[k] += t.elapsed().as_secs_f64() * 1e3 / count as f64 };
+            let low = card_vram_used();
+            let mut hs = vec![];
+            for i in 0..count {
+                timed(0, &mut || hs.push(take(p).unwrap()));
+                let h = hs[i as usize];
+                timed(1, &mut || bind(base + i * p, p, h).unwrap());
+            }
+            let with = state();
+            for (i, h) in hs.into_iter().enumerate() {
+                timed(2, &mut || unbind(base + i as u64 * p, p).unwrap());
+                timed(3, &mut || give(h).unwrap());
+            }
+            eprintln!("6. portions of {} MiB, mean of {count}: create {:.3} ms, map with access {:.3} ms, unmap {:.3} ms, release {:.3} ms ({with} with them mapped)", mib(p), s[0], s[1], s[2], s[3]);
+            fall(low);
+        }
+        // 5. Mapped until the card is full: a second range of 24 GiB beside the 5 GiB, each portion written.
+        let far = reserve_range(24 << 30).expect("a range of 24 GiB");
+        let (gtt0, mut moved) = (gtt(), false);
+        let mut fill = vec![];
+        let mut end = String::from("24 GiB mapped without an error");
+        for i in 0..96u64 {
+            let (before, at) = (state(), far + i * portion);
+            let h = match take(portion) { Ok(h) => h, Err(e) => { end = format!("portion {i}: {e:#}; {before}"); break } };
+            if let Err(e) = bind(at, portion, h) { end = format!("portion {i}: {e:#}; {before}"); give(h).unwrap(); break; }
+            fill.push(h);
+            if let Err(e) = be.memset(&Buf::new(at, portion as usize, ())).and_then(|_| be.sync()) { end = format!("writing portion {i}: {e:#}; {before}"); break; }
+            if !moved && gtt() > gtt0 + (32 << 20) { moved = true; eprintln!("5. system memory of the card grows with portion {i}: {before} before it, {} after", state()); }
+        }
+        eprintln!("5. filling the card in portions of 256 MiB: {} portions mapped beside the first 5 GiB; {end}; now {}", fill.len(), state());
+        let small = take(2 << 20).map(|h| give(h).unwrap());
+        eprintln!("5. a portion of 2 MiB then: {}", match small { Ok(()) => "fits".to_owned(), Err(e) => format!("{e:#}") });
+        eprintln!("5. a hipMalloc of 160 MiB then: {}", match g.alloc(160 << 20) { Ok(_) => "succeeds".to_owned(), Err(e) => format!("{e:#}") });
+        match get(0, false) { Ok(v) => eprintln!("5. the first portion after that: {} of {n} values kept", pat(1).iter().zip(v).filter(|(a, b)| **a + 1.0 == *b).count()), Err(e) => eprintln!("5. {e:#}") }
+        be.sync().unwrap();
+        for (i, h) in fill.into_iter().enumerate() { unbind(far + i as u64 * portion, portion).unwrap(); give(h).unwrap(); }
+        for (i, h) in mems.into_iter().enumerate() { unbind(addr + i as u64 * portion, portion).unwrap(); give(h).unwrap(); }
+        g.hip.check(unsafe { address_free(far as P, 24 << 30) }, "hipMemAddressFree").unwrap();
+        g.hip.check(unsafe { address_free(addr as P, total as usize) }, "hipMemAddressFree").unwrap();
+        let waited = fall(start);
+        eprintln!("end: {} after {waited} ms ({} MiB at start)", state(), mib(start));
+    }
+
     /// The dense GEMV's launch is sized to ~2 blocks per CU: check the shapes the measurement covered on gfx1201
     /// (64 CUs, 8 warps per 256-thread block).
     #[test]

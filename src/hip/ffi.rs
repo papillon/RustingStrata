@@ -312,6 +312,10 @@ impl Hip {
         Some(*s)
     }
 
+    /// An entry point only a test uses.
+    #[cfg(test)]
+    pub unsafe fn probe_sym<T: Copy>(&self, name: &str) -> Option<T> { unsafe { Self::sym(&self._lib, name) } }
+
     unsafe fn bind(lib: Library) -> Option<Hip> {
         macro_rules! g { ($n:literal) => { unsafe { Self::sym(&lib, $n)? } } }
         Some(Hip {
