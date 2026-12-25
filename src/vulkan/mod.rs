@@ -1778,7 +1778,8 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 }
 
 #[allow(unused_variables)]
-/// Prefill chunks score with `qsa_score_s` (the f32 scores, bit for bit `qsa_score`'s); `STRATA_QSA_SCORE=old` takes the
+/// Prefill chunks score with `idx_scores_cm` (cooperative matrices, f16 inputs) where the device has them, else with
+/// `qsa_score_s`. `STRATA_QSA_SCORE=s` keeps `qsa_score_s` (the f32 scores, bit for bit `qsa_score`'s), `=old` takes the
 /// per-8-rows `qsa_score` as on CUDA (A/B).
 /// Workgroups a row of `qsa_select_m` (at most 64), and its scratch words a row (zeroed; up to 16 rows): three
 /// histograms of 2048, 8 state words, two counts a workgroup. Both as in qsa_select_m.comp.
@@ -2995,7 +2996,11 @@ impl Backend for Vk {
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
         let args: [&dyn Arg; 8] = [&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)];
-        if rows >= 16 && *QSA_SCORE != "old" {
+        if rows >= 16 && QSA_SCORE.is_empty() && self.idx_scores_cm(q, None, pool, score, step, r0, rows, nbs, top)? {
+            // A prefill chunk on cooperative matrices: f16 inputs, so not qsa_score_s's bits (synthetic data: 0.04 % of
+            // the selected cells differ). RX 9070 XT, one layer's 64 calls of a 4096-row chunk: 252K positions 34.6 ->
+            // 4.5 ms, 504K 68.6 -> 11.1 ms.
+        } else if rows >= 16 && *QSA_SCORE != "old" {
             // A prefill chunk: `qsa_score_s`, the same scores to the bit. RX 9070 XT, one layer's 64 calls of a 4096-row
             // chunk at 252K positions: 73.9 ms with `qsa_score`, 34.2 with `qsa_score_s`.
             self.run("qsa_score_s", &[], [64, rows.div_ceil(8), 1], &args)?;

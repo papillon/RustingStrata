@@ -2667,7 +2667,9 @@ fn attn_prefill_q8_kv_is_repeatable() {
 
 /// A prefill chunk (16 rows or more) scores with `qsa_score_s`; one row a call (decode) takes `qsa_score`. Both must
 /// give the same bits: every score, and so every cell list the select makes from them. Rows below and past `top`
-/// blocks, and chunks that leave a partial last `qsa_score_s` CTA.
+/// blocks, and chunks that leave a partial last `qsa_score_s` CTA. On Vulkan with cooperative matrices the chunk
+/// takes `idx_scores_cm` (f16 inputs): there the scores must agree to 2e-3 relative (of max(|score|, 1)), every
+/// score past the causal limit must stay unwritten, and at most 1 % of the selected cells may differ.
 #[test]
 fn qsa_chunk_kernels_match_per_row_kernels() {
     let (nbs, top) = (4096usize, 512usize);
@@ -2692,11 +2694,34 @@ fn qsa_chunk_kernels_match_per_row_kernels() {
             let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
             assert!(a.iter().any(|&x| x > 0.0), "{bk}: {rows} rows from {p0}: no score was written");
             let (la, lb) = (down::<i32>(g, &l_chunk), down::<i32>(g, &l_row));
-            for r in 0..rows {
-                let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
-                let n = if y[0] < 0 { 1 } else { 1 + y[0] as usize };
-                assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0}: row {r} selects other cells");
+            if diff == 0 || bk != "vulkan" {
+                assert_eq!(diff, 0, "{bk}: {rows} rows from {p0}: {diff} scores differ in their bits");
+                for r in 0..rows {
+                    let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
+                    let n = if y[0] < 0 { 1 } else { 1 + y[0] as usize };
+                    assert_eq!(&x[..n], &y[..n], "{bk}: {rows} rows from {p0}: row {r} selects other cells");
+                }
+                continue;
             }
+            let (mut worst, mut cells, mut moved) = (0f32, 0usize, 0usize);
+            for r in 0..rows {
+                let nb = (p0 + r + 1) / 4;
+                for i in r * nbs..(r + 1) * nbs {
+                    let (x, y) = (a[i], b[i]);
+                    if i - r * nbs >= nb || nb <= top { assert_eq!(x.to_bits(), y.to_bits(), "{bk}: {rows} rows from {p0}: row {r}: unwritten score {i}"); }
+                    worst = worst.max((x - y).abs() / y.abs().max(1.0));
+                }
+                let (x, y) = (&la[r * sst..(r + 1) * sst], &lb[r * sst..(r + 1) * sst]);
+                assert_eq!(x[0], y[0], "{bk}: {rows} rows from {p0}: row {r}: count");
+                if y[0] < 0 { continue; }
+                let n = 1 + y[0] as usize;
+                let sx: std::collections::HashSet<i32> = x[1..n].iter().copied().collect();
+                cells += n - 1;
+                moved += y[1..n].iter().filter(|c| !sx.contains(c)).count();
+            }
+            println!("{bk}: {rows} rows from {p0}: worst score error {worst:.2e}, {moved}/{cells} selected cells moved");
+            assert!(worst <= 2e-3, "{bk}: {rows} rows from {p0}: score error {worst}");
+            assert!(moved * 100 <= cells, "{bk}: {rows} rows from {p0}: {moved} of {cells} selected cells moved");
         }
     }
 }
@@ -2769,6 +2794,7 @@ fn qsa_select_matches_reference() {
         unsafe { std::env::remove_var("STRATA_QSA_DEC") };
     }
 }
+
 /// A deep decode or verify step may select with the backend's multi-block kernels (`par`, HIP's `qsa_sel_*`): the cell
 /// lists must be the one-block `qsa_select`'s, cell for cell. Random scores at two depths, 1 and 3 rows, a depth that
 /// is not a multiple of the slice size; scores tied in groups; a threshold of exactly 0, with its ties in every slice;
