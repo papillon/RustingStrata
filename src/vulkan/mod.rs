@@ -17,11 +17,11 @@ pub mod spv_smem;
 const STAGING: usize = 64 << 20;
 /// Staged copies are submitted once this many bytes are queued: a submit per expert matrix costs more than the copy.
 const SUBMIT_BYTES: usize = 4 << 20;
-
 /// SPIR-V of every kernel, from `tools/gen_spirv.sh`.
 const SPV: &[(&str, &[u8])] = &[
     ("add", include_bytes!("spv/add.spv")),
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
+    ("topk_rows", include_bytes!("spv/topk_rows.spv")),
     ("attn_decode", include_bytes!("spv/attn_decode.spv")),
     ("attn_decode_llama", include_bytes!("spv/attn_decode_llama.spv")),
     ("attn_merge", include_bytes!("spv/attn_merge.spv")),
