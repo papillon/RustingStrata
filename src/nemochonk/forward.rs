@@ -682,6 +682,8 @@ impl<'a> NemoModel<'a> {
         self.prompt_total = 0;
         self.chunk_found.1 = 0;
         crate::deepseek::mat::forget_rows(&self.card_keys());
+        // The experts get the room of the rows back; with `--fixed-experts` none would come, and the next context takes it.
+        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_grow(); }
     }
 
     /// Snapshot the state after `toks` for `restore` (see `Checkpoint`): the recurrent states come from where they

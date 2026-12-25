@@ -1409,6 +1409,15 @@ pub(crate) mod tests {
         stub.card = Some(std::sync::Arc::new(StubCard { size, used: 0.into(), next: (1 << 40).into(), gone: Box::new(gone) }));
         Box::new(stub)
     }
+    /// `portions_stub` that names itself the Vulkan backend; nothing records its copies.
+    pub(crate) fn vulkan_portions_stub(size: usize) -> Box<dyn Backend> {
+        let mut stub = StubPin::new(|_| Ok(false), vec![]);
+        stub.copy = Some(Box::new(|_, _| Ok(())));
+        stub.moved = Some(Box::new(|_, _, _| ()));
+        stub.vulkan = true;
+        stub.card = Some(std::sync::Arc::new(StubCard { size, used: 0.into(), next: (1 << 40).into(), gone: Box::new(|_, _| ()) }));
+        Box::new(stub)
+    }
     impl StubPin {
         pub(crate) fn new(pin: impl Fn(usize) -> anyhow::Result<bool> + Send + Sync + 'static, under: Vec<(usize, usize, u64)>) -> StubPin {
             StubPin { rows: None, copy: None, moved: None, used: None, vulkan: false, card: None, pin: Box::new(pin), under, pinned: Default::default(), unpinned: Default::default() }

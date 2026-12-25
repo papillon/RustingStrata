@@ -85,7 +85,7 @@ impl Dev {
         if done.is_err() {
             for (r, &had) in rows.iter().zip(&had) { let _ = self.ranges[&r.0].unbind_from(had); }
             self.parts[0].budget = budget;
-            if !self.lending { self.tier_grow(); }
+            self.tier_grow();
         }
         for (key, ..) in rows {
             let r = &self.ranges[key];
@@ -94,7 +94,8 @@ impl Dev {
         }
         done
     }
-    /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch take (`rows_ensure`).
+    /// Room on the card for the `need` bytes that `rows` and `scr` bytes of scratch or of a prompt chunk's buffers take
+    /// (`rows_ensure`, `chunk_ensure`).
     fn make_room(&mut self, need: usize, rows: &[RowsAt], scr: usize) -> anyhow::Result<()> {
         let n = rows.iter().map(|r| r.3).max().unwrap_or(0);
         let (mut room, had) = (self.room_for(need), self.exs.len());
@@ -122,7 +123,8 @@ impl Dev {
             return Err(NoRoom { fits, tokens: n, need, room }.into());
         }
         if self.exs.len() < had {
-            crate::say!("warning: the context of {n} tokens takes room from the expert cache, which now holds {} expert matrices in VRAM", self.exs.len());
+            crate::detail!("expert cache: {} matrices leave for {}, {} stay in VRAM", had - self.exs.len(),
+                if n > 0 { format!("a context of {n} tokens") } else { format!("{} MiB of a prompt chunk's buffers", need >> 20) }, self.exs.len());
         }
         Ok(())
     }

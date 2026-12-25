@@ -477,7 +477,9 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   (`STRATA_CHUNK_MAX`) down by halves. This is meant for `--arena`, where the prompt borrows the room from the expert cache.
 - 1.25 GiB, 272 KiB a chunk token and 13 KiB a token of `--ctx` (65,536 without one) stay free of weights: about
   4.2 GiB at the defaults, 1.1 GiB less with `--chunk 4096`. With `--arena`, `dynamic` counts 1024 tokens here and a
-  larger fixed chunk 8192.
+  larger fixed chunk 8192, and only the dense weights keep this free: the expert cache fills the card up to
+  `--vram-margin` (at least 650 MiB) and 256 MiB for a decode step, and gives room back as the context grows.
+  `STRATA_DS_GPU_EXPERTS` or `STRATA_DS_GPU_FRACTION` caps it.
 
 On HIP fast mode runs a prompt chunk on the card too: the streams, the recurrent layers and, past 2,048 keys, the scores
 (`idx_score`), the key choice (`idx_select`, with the CPU path's order and tie-break) and the attention over the chosen rows
