@@ -30,6 +30,8 @@ pub(super) struct NemoDev {
     /// Block input of the FFN (floats 0..n) and router input (n..2n), read back together.
     pub fin: Buf,
     pub upd: Buf,
+    /// Hidden row of a dense FFN on the device (`ffn_dense`).
+    pub hid: Buf,
     pub q: Buf,
     pub k: Buf,
     pub v: Buf,
@@ -135,6 +137,30 @@ impl NemoDev {
         Some((v, routed))
     }
 
+    /// The FFN's block input of layer `il` into `fin[..n]`, queued (the router input is in `fin[n..]` from `route_read`).
+    /// Returns the device addresses of the block input and the router input.
+    pub fn ffn_read(&self, d: &Dev, il: usize, eps: f32) -> Option<(u64, u64)> {
+        let f = self.layers[il].ffn.as_ref()?;
+        be(d).nemo_read(Self::a(&self.xs), f.hc.read(), Self::a(&f.norm), Self::a(&self.fin), self.n, eps).ok()?;
+        Some((Self::a(&self.fin), Self::a(&self.fin) + 4 * self.n as u64))
+    }
+
+    /// Dense FFN of layer `il` wholly on the device, queued: the block input, up, the clamped squared ReLU, down, the
+    /// stream write. None (nothing queued) unless both matrices are in VRAM on the first GPU.
+    pub fn ffn_dense(&self, d: &Dev, il: usize, up: &Mat, down: &Mat, eps: f32) -> Option<()> {
+        if !resident(d, &[up, down]) || 4 * up.rows > self.hid.len() { return None; }
+        let f = self.layers[il].ffn.as_ref()?;
+        let p = &d.parts[0];
+        let (owned, ts) = d.tensors(p, &[&[*up, *down][..]])?;
+        let b = &*p.be;
+        b.nemo_read(Self::a(&self.xs), f.hc.read(), Self::a(&f.norm), Self::a(&self.fin), self.n, eps).ok()?;
+        b.gemv(&ts[0], Self::a(&self.fin), Self::a(&self.hid)).ok()?;
+        b.relu_sqr(Self::a(&self.hid), up.rows, super::RELU_CLAMP).ok()?;
+        b.gemv(&ts[1], Self::a(&self.hid), Self::a(&self.upd)).ok()?;
+        b.nemo_write(Self::a(&self.xs), f.hc.mix(), f.hc.write(), Self::a(&self.upd), self.n).ok()?;
+        drop(owned);
+        Some(())
+    }
     /// The FFN's output of layer `il` goes up and into the streams (queued).
     pub fn ffn_out(&self, d: &Dev, il: usize, upd: &[f32]) -> Option<()> {
         let f = self.layers[il].ffn.as_ref()?;
