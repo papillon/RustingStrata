@@ -357,6 +357,8 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   recently used experts, and the others are copied in two layers ahead. When decode resumes, the cache takes its slots
   back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute. This needs a driver with sparse
   buffers; without them, or without `--arena`, experts stream through the three slots.
+- `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
+  new, also when the client leaves the thinking out of the history.
 - A prompt is read in chunks of 8192 tokens. Where the card has no room for one, the chunk is halved for that prompt,
   down to 1024. `--chunk N` fixes the size: if it does not fit, the layers run one by one through host memory, with a
   warning. On CUDA stay at 1024 or less: above it sparse attention runs on the CPU. With `--chunk dynamic` each prompt takes the largest size that fits, from 16384 tokens
