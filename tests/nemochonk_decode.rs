@@ -655,6 +655,42 @@ fn greedy_spec(m: &mut NemoModel, prompt: &[u32], n: usize) -> (Vec<u32>, Vec<f3
     (out, logits)
 }
 
+/// Sampled replies with the MTP block (`mtp_verify_pick`) against the trunk alone: the sampler takes every token from the trunk's logits, so the
+/// same seed gives the same tokens, whatever was drafted; over temperatures and samplers, with accepted and rejected drafts.
+fn sampled_matches_plain(m: &mut NemoModel, prompt: &[u32]) {
+    use rusting_strata::ops::Sampler;
+    let before = m.drafts;
+    for (k, (temp, top_k, min_p, repeat)) in [(0.05, 0, 0.0, 1.0), (0.3, 0, 0.005, 1.0), (0.7, 5, 0.0, 1.1), (1.0, 0, 0.005, 1.0), (2.0, 3, 0.0, 1.0)].into_iter().enumerate() {
+        let sampler = || Sampler { temp, top_k, min_p, repeat, rng: 1234 + k as u64, ..Sampler::greedy() };
+        let n = 24;
+        m.reset();
+        let (mut smp, mut want) = (sampler(), vec![]);
+        let mut logits = m.prefill(prompt).unwrap();
+        for _ in 0..n {
+            let t = smp.pick(&logits).unwrap() as u32;
+            want.push(t);
+            logits = m.step(t).unwrap();
+        }
+        m.reset();
+        let (mut smp, mut got) = (sampler(), vec![]);
+        let mut logits = m.prefill(prompt).unwrap();
+        let mut ahead = None;
+        while got.len() < n {
+            let t = ahead.take().unwrap_or_else(|| smp.pick(&logits).unwrap() as u32);
+            got.push(t);
+            let d = m.mtp_draft(t).unwrap();
+            let (u, l) = m.mtp_verify_pick(t, d, |l| smp.pick(l).unwrap() as u32).unwrap();
+            assert_eq!(m.toks.len(), prompt.len() + got.len() + (u == d) as usize, "the caches hold the draft only where it was taken");
+            if u == d { got.push(u); logits = l; } else { ahead = Some(u); }
+        }
+        got.truncate(n);
+        assert_eq!(got, want, "temperature {temp}, top-k {top_k}, min-p {min_p}, repeat {repeat}");
+    }
+    let (n, ok) = (m.drafts.0 - before.0, m.drafts.1 - before.1);
+    eprintln!("MTP sampled: drafts accepted {ok}/{n}");
+    assert!(ok > 0 && ok < n, "accepted and rejected drafts: {ok} of {n}");
+}
+
 /// The MTP draft block on the small MXFP4 model with a fifth block (`nextn_predict_layers = 1`): an accepted draft
 /// keeps both rows, a rejected one rolls the trunk and the draft cache back and runs the anchor alone, and a greedy
 /// draft loop emits the trunk's own tokens (one prompt chunk and several).
@@ -714,6 +750,7 @@ fn mtp_draft_verify_matches_the_trunk() {
     let l_nx_got = m.step(x).unwrap();
     assert_eq!(m.toks, toks_nx, "the state after a rejected verify continues as the anchor alone");
     close(&l_nx_got, &l_nx, "step after reject");
+    sampled_matches_plain(&mut m, &prompt);
     // The greedy draft loop against the trunk alone, one chunk and several.
     for chunk in ["64", "7"] {
         // SAFETY: ENV_LOCK held.
@@ -820,6 +857,7 @@ fn mtp_card_verify_matches_the_host() {
     // the GPU and the host's expert path, as the device-route tests show).
     m.reset();
     let (ids_c, l_c) = greedy_spec(&mut m, &prompt, 12);
+    sampled_matches_plain(&mut m, &prompt);
     let drafts = m.drafts;
     assert!(drafts.0 > 0 && drafts.1 <= drafts.0, "card drafts {drafts:?}");
     m.reset();
