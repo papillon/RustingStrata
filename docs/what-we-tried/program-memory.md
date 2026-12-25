@@ -1,4 +1,4 @@
-# Let the card use RAM the program allocated itself
+# Let the GPU use RAM the program allocated itself
 
 **Did not help.** Model: Qwen4 35B-A3B (`UD-Q4_K_XL`). [Back to the overview](../WHAT_WE_TRIED.md)
 
@@ -10,8 +10,8 @@ Vulkan can use existing program memory (`VK_EXT_external_memory_host`). That wou
 
 | | Before (tok/s) | After (tok/s) |
 |---|---:|---:|
-| Prompt, 4K | 2132 | 109 |
-| Answer | 142 | 41 |
+| Prefill, 4K prompt | 2132 | 109 |
+| Decode | 142 | 41 |
 
 ## Result
 

@@ -1,10 +1,10 @@
-# Let the card read the model file directly
+# Let the GPU read the model file directly
 
 **Did not help.** Model: Qwen4 35B-A3B (`UD-Q4_K_XL`). [Back to the overview](../WHAT_WE_TRIED.md)
 
 ## Problem
 
-If the card could read the mapped file, the experts would not need a copy in RAM at all.
+If the GPU could read the mapped file, the experts would not need a copy in RAM at all.
 
 ## Measured
 

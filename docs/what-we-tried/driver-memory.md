@@ -4,11 +4,11 @@
 
 ## Problem
 
-Every expert the card needed went through RAM three times: the CPU read it, wrote it to a transfer buffer, and the card read it from there.
+Every expert the GPU needed went through RAM three times: the CPU read it, wrote it to a transfer buffer, and the GPU read it from there.
 
 ## Measured
 
-| Prompt | Prompt speed | Answer speed |
+| Prompt | Prefill | Decode |
 |---:|---:|---:|
 | 4K | +6% | +4% |
 | 245K | +16 to 17% | +4 to 7% |
@@ -17,4 +17,4 @@ Every expert the card needed went through RAM three times: the CPU read it, wrot
 
 ## Result
 
-The experts are loaded once into RAM that the driver manages. The card copies from there directly, and the CPU computes from the same copy.
+The experts are loaded once into RAM that the driver manages. The GPU copies from there directly, and the CPU computes from the same copy.

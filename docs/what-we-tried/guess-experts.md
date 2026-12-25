@@ -4,11 +4,11 @@
 
 ## Problem
 
-If we knew which experts would be missing next, the card could fetch them early.
+If we knew which experts would be missing next, the GPU could fetch them early.
 
 ## Measured
 
-Only 5 to 17% of the missing experts had also been missing for the same layer one request before.
+Only 5 to 17% of the missing experts had also been missing in the same layer for the previous token.
 
 ## Result
 

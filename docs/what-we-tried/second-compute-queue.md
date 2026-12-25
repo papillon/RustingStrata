@@ -8,7 +8,7 @@ We wanted the copies to run next to the computation without an experimental driv
 
 ## Measured
 
-The copy left the main path (178 to 4 ms), but the next stage took longer (126 to 255 ms). Overall 2040 against 2038 tok/s.
+The copy left the main path (178 to 4 ms), but the next stage took longer (126 to 255 ms). Prefill overall: 2040 tok/s with it, 2038 without.
 
 ## Result
 

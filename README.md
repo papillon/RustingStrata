@@ -6,35 +6,49 @@ On an RX 9070 XT 16 GB, Ryzen 9 5950X, 64 GB DDR4, Linux with RADV, using the fi
 
 | | |
 |---|---|
-| Reading an 8K prompt | 3500 tok/s |
-| Reading a 64K prompt | 3600 tok/s |
-| Answering after a 64K prompt, with MTP | 88 tok/s |
+| Prefill, 64K prompt | 3600 tok/s |
+| Decode after that, with MTP | 88 tok/s |
 
 ## Run it
 
-You need 64 GB of RAM, Linux and a recent Mesa. RDNA4 is what this is tested on.
+You need Linux, 64 GB of RAM with about 53 GB free, Mesa 26.1 or newer and Rust 1.95 or newer. This is tested on RDNA4 only. Other cards should run it without some of the speedups.
 
-1. Download from [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF): the folder `UD-Q4_K_XL` and the file `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`.
-2. Let the card use more of your RAM. By default Linux gives an AMD card at most half of it, and the 47 GB of experts do not fit in 32. Add `ttm.pages_limit=14680064` (56 GB) to the kernel command line and reboot. It also runs without this, but slower: a third of the experts then take a detour through the CPU. This is a limit, it does not reserve anything. [More about it](docs/what-we-tried/ram-limit.md)
-3. Build and start:
+1. Build:
 
 ```bash
 git clone -b later https://github.com/papillon/RustingStrata.git && cd RustingStrata
 cargo build --release
+```
 
+2. Download the model and its MTP file into the same folder, from [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) (57 GB):
+
+```bash
+hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --local-dir . \
+  UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf \
+  mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+```
+
+3. Let the GPU use more of your RAM. By default Linux gives an AMD GPU at most half of it, and the 47 GB of experts do not fit in 32. Add `ttm.pages_limit=14680064` (56 GB) to the kernel command line and reboot. This is a limit, it does not reserve anything. It also runs without this, but expect it to be slower. [More about it](docs/what-we-tried/ram-limit.md)
+
+4. Start:
+
+```bash
 STRATA_NEMO_FAST=1 STRATA_NEMO_DEVROUTE=1 RADV_EXPERIMENTAL=transfer_queue \
 target/release/rustingstrata serve --gpu --backend vulkan --arena --ctx 262144 --vram-margin 1024 \
   --model UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
   --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 ```
 
+The line `arena: 47328 of 47328 MB` at start says that all experts fit.
+
 Fast mode rounds differently from the default path, so answers can differ slightly.
 
 ## What is in it
 
-- NemoChonk: [#521](https://github.com/RustingStudio/RustingStrata/pull/521), [#531](https://github.com/RustingStudio/RustingStrata/pull/531) and [#594](https://github.com/RustingStudio/RustingStrata/pull/594), and on top of them experts chosen on the card, MTP drafts and short prompts that start faster
-- Prompts of other quantized models on RDNA3 and RDNA4: the int8 kernel runs up to twice as fast
-- Qwen4: faster long prompts and answers
+- NemoChonk: [#521](https://github.com/RustingStudio/RustingStrata/pull/521), [#531](https://github.com/RustingStudio/RustingStrata/pull/531) and [#594](https://github.com/RustingStudio/RustingStrata/pull/594), and on top of them experts chosen on the GPU, MTP drafts and short prompts that start faster
+- Prompts of other quantized models on RDNA4: a faster int8 kernel, for example 453 to 902 tok/s on Qwen3.8-27B
+- Qwen4: faster prefill with long prompts, and faster decode
 
 The commits are in order and each explains one step. [What we tried](docs/WHAT_WE_TRIED.md) lists what helped and what didn't.
 
