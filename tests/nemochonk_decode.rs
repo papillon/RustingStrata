@@ -350,3 +350,182 @@ fn stored_mxfp8_loads_on_cpu_and_vulkan() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The MXFP4 decode experts over an address table (`STRATA_NEMO_EXPERT_GEMV`, `nemo_experts_1_f8`) and with the
+/// experts chosen on the card (`STRATA_NEMO_DEVROUTE`) against the same token through `moe_f8` tiles
+/// (`STRATA_NEMO_EARLYMOE` all): the logits must agree.
+#[test]
+fn mxfp4_experts_match_tiles() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_EARLYMOE", "1");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_mx_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_mxfp4.gguf");
+    build_mxfp4(&path);
+    let g = Gguf::open(&path).unwrap();
+    let child = std::env::var_os("NEMO_TEST_DEVROUTE").is_some();
+    if child {
+        // A tight expert budget (half the experts' bytes): some picks are resident, the others go through the mailbox
+        // to the CPU worker, and the admission between tokens swaps slots and patches the tables.
+        let (mut plain, mut exps) = (0usize, 0usize);
+        for t in g.tensors.values() {
+            if t.name.contains("_exps") { exps += g.bytes(t).len() }
+            else if t.dims.len() == 2 && t.name != "token_embd.weight" { plain += g.bytes(t).len() }
+        }
+        eprintln!("tiny MXFP4: plain 2D {plain} bytes, experts {exps} bytes, budget {}", plain + exps / 2);
+        // SAFETY: before the GPU path opens.
+        unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) };
+    }
+    let mut m = NemoModel::new(&g).unwrap();
+    let steps = |m: &mut NemoModel, dev: bool| {
+        // In the child: budget and device set before the first model; the parent's model ran with the plain budget.
+        unsafe {
+            if dev { std::env::set_var("STRATA_NEMO_DEVROUTE", "1"); std::env::remove_var("STRATA_NEMO_NOADMIT"); std::env::remove_var("STRATA_NEMO_EXPERT_GEMV"); }
+            else { std::env::remove_var("STRATA_NEMO_DEVROUTE"); std::env::set_var("STRATA_NEMO_NOADMIT", "1"); std::env::remove_var("STRATA_NEMO_EXPERT_GEMV"); }
+        }
+        m.reset();
+        m.prefill(&toks(2300, 5)).unwrap();
+        [m.step(11).unwrap(), m.step(12).unwrap(), m.step(13).unwrap(), m.step(14).unwrap()]
+    };
+    if !child {
+        let step = |m: &mut NemoModel, gemv: bool, dev: bool| {
+            unsafe {
+                if gemv { std::env::set_var("STRATA_NEMO_EXPERT_GEMV", "1") } else { std::env::remove_var("STRATA_NEMO_EXPERT_GEMV") }
+                if dev { std::env::set_var("STRATA_NEMO_DEVROUTE", "1") } else { std::env::remove_var("STRATA_NEMO_DEVROUTE") }
+            }
+            m.reset();
+            m.prefill(&toks(2300, 5)).unwrap();
+            m.step(11).unwrap()
+        };
+        let before = rusting_strata::deepseek::mat::EXPERT_GEMV.load(std::sync::atomic::Ordering::Relaxed);
+        let gemv = step(&mut m, true, false);
+        let calls = rusting_strata::deepseek::mat::EXPERT_GEMV.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(calls > 0, "the address-table kernel did not run");
+        let tiles = step(&mut m, false, false);
+        let range = tiles.iter().cloned().fold(f32::MIN, f32::max) - tiles.iter().cloned().fold(f32::MAX, f32::min);
+        let diff = gemv.iter().zip(&tiles).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("MXFP4 decode experts: GEMV against tiles max diff {diff:.8} of a logit range {range:.3} ({calls} calls)");
+        assert!(diff <= 0.002 * range, "GEMV and tile paths differ by {diff} (range {range})");
+        let before = rusting_strata::nemochonk::forward::devroute_layers();
+        let dev = step(&mut m, false, true);
+        let layers = rusting_strata::nemochonk::forward::devroute_layers() - before;
+        assert!(layers > 0, "the device-route layers did not run");
+        let diff = dev.iter().zip(&tiles).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("MXFP4 decode experts: device route against tiles max diff {diff:.8} of a logit range {range:.3} ({layers} layers)");
+        assert!(diff <= 0.002 * range, "device route and tile paths differ by {diff} (range {range})");
+        unsafe { std::env::remove_var("STRATA_NEMO_DEVROUTE") };
+        // The mixed case in a child process (the budget is fixed when the GPU path opens).
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mxfp4_experts_match_tiles", "--nocapture"]).env("NEMO_TEST_DEVROUTE", "1").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{err}");
+        assert!(out.status.success() && err.contains("mixed"), "the mixed-budget run failed");
+    } else {
+        let tiles = steps(&mut m, false);
+        let before = rusting_strata::nemochonk::forward::devroute_picks();
+        let before_l = rusting_strata::nemochonk::forward::devroute_layers();
+        let dev = steps(&mut m, true);
+        let layers = rusting_strata::nemochonk::forward::devroute_layers() - before_l;
+        let after = rusting_strata::nemochonk::forward::devroute_picks();
+        let (cpu, all) = (after.0 - before.0, after.1 - before.1);
+        eprintln!("MXFP4 decode experts: mixed device route: {layers} layers, {cpu} of {all} picks on the CPU");
+        assert!(layers > 0 && all > 0, "the device route did not run");
+        assert!(cpu > 0 && cpu < all, "the mixed run had {cpu} of {all} picks on the CPU");
+        for (i, (a, b)) in dev.iter().zip(&tiles).enumerate() {
+            let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+            let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            eprintln!("MXFP4 decode experts: mixed device route token {i}: max diff {diff:.8} of {range:.3}");
+            assert!(diff <= 0.002 * range, "mixed device route and tiles differ on token {i} by {diff} (range {range})");
+        }
+        unsafe { std::env::set_var("STRATA_NEMO_NOADMIT", "1"); std::env::remove_var("STRATA_NEMO_DEVROUTE"); }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The device route with the real NemoChonk expert shapes (latent 768, expert width 1024, 12 experts, 10 picks) on the
+/// small MXFP4 model, in a child process (its own expert budget): a mixed residency with the CPU worker and the
+/// admission between tokens, against the `moe_f8` tile path.
+#[test]
+fn mxfp4_devroute_wide_shapes() {
+    if std::env::var_os("NEMO_TEST_WIDE").is_none() {
+        for mode in ["all", "tight"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mxfp4_devroute_wide_shapes", "--nocapture"]).env("NEMO_TEST_WIDE", mode).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{err}");
+            assert!(out.status.success() && err.contains("wide shapes"), "the wide-shape device route run ({mode}) failed");
+        }
+        return;
+    }
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    // SAFETY: before the GPU path opens; this process runs only this test.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_EARLYMOE", "1");
+    }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_wide_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_wide.gguf");
+    build_mxfp4_wide(&path);
+    let tight = std::env::var("NEMO_TEST_WIDE").is_ok_and(|v| v == "tight");
+    // The tight run uses the host-visible arena (`--arena`), so the decode admission copies experts from their arena
+    // homes (`dtod`) instead of through the staging ring.
+    let g = if tight {
+        Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap()
+    } else { Gguf::open(&path).unwrap() };
+    let (mut plain, mut exps) = (0usize, 0usize);
+    for t in g.tensors.values() {
+        if t.name.contains("_exps") { exps += g.bytes(t).len() }
+        else if t.dims.len() == 2 && t.name != "token_embd.weight" { plain += g.bytes(t).len() }
+    }
+    // SAFETY: before the GPU path opens.
+    if tight { unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", format!("{}", (plain + exps / 2) as f64 / 1e9)) } }
+    let mut m = NemoModel::new(&g).unwrap();
+    if tight {
+        let n = m.arena_tensors();
+        eprintln!("wide shapes: arena holds {n} expert matrices");
+        assert!(n > 0, "the arena holds no expert matrices");
+    }
+    let run = |m: &mut NemoModel, dev: bool| {
+        unsafe {
+            if dev { std::env::set_var("STRATA_NEMO_DEVROUTE", "1"); std::env::remove_var("STRATA_NEMO_NOADMIT"); }
+            else { std::env::remove_var("STRATA_NEMO_DEVROUTE"); std::env::set_var("STRATA_NEMO_NOADMIT", "1"); }
+            std::env::remove_var("STRATA_NEMO_EXPERT_GEMV");
+        }
+        m.reset();
+        m.prefill(&toks(2300, 5)).unwrap();
+        // Enough tokens that admissions evict experts of other layers (slots are shared across layers by shape) and
+        // pick them again: a table entry left pointing at a new owner would show up here.
+        (11..23u32).map(|t| m.step(t).unwrap()).collect::<Vec<_>>()
+    };
+    let tiles = run(&mut m, false);
+    let (p0, l0) = rusting_strata::nemochonk::forward::devroute_picks();
+    let before = rusting_strata::nemochonk::forward::devroute_layers();
+    let dev = run(&mut m, true);
+    let layers = rusting_strata::nemochonk::forward::devroute_layers() - before;
+    let (p1, l1) = rusting_strata::nemochonk::forward::devroute_picks();
+    let (cpu, all) = (p1 - p0, l1 - l0);
+    eprintln!("wide shapes ({}): plain 2D {plain} bytes, experts {exps} bytes; {layers} layers, {cpu} of {all} picks on the CPU",
+        if tight { "tight" } else { "all resident" });
+    assert!(layers > 0 && all > 0, "wide shapes: {layers} layers, {cpu} of {all} picks on the CPU");
+    if tight { assert!(cpu > 0 && cpu < all, "wide shapes: {layers} layers, {cpu} of {all} picks on the CPU"); }
+    // An expert of the CPU worker rounds differently from the tiles, which moves these logits by up to 0.6 % at this prompt.
+    for (i, (a, b)) in dev.iter().zip(&tiles).enumerate() {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("wide shapes token {i}: max diff {diff:.8} of {range:.3}");
+        assert!(diff <= 0.01 * range, "wide shapes token {i}: the device route and tiles differ by {diff} (range {range})");
+    }
+    unsafe { std::env::remove_var("STRATA_NEMO_DEVROUTE"); std::env::set_var("STRATA_NEMO_NOADMIT", "1"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
