@@ -215,6 +215,12 @@ const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), 
 /// BAR (and holds its own writes from the host), so the mailbox is memory the GPU does not cache (flags 0x40, 0x80).
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
+/// The CPU expert mailbox with VK_AMD_device_coherent_memory: host memory (cached for the host if possible) that the
+/// GPU does not cache, so its polls of the worker's DONE word still see the host's write. The worker reads each
+/// request's routing and activation from its own cache instead of through the BAR (our qwen4 branch, 94fb26bf); the
+/// GPU's writes of them are posted PCIe writes, its DONE polls and result reads PCIe reads.
+const MAILBOX_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xce), vk::MemoryPropertyFlags::from_raw(0xc6),
+    vk::MemoryPropertyFlags::from_raw(0xc7)];
 
 // Allocation and initial fill must cover the same last word, even for a one-byte buffer.
 fn buffer_size(bytes: usize) -> u64 { bytes.max(1).next_multiple_of(4) as u64 }
@@ -280,6 +286,9 @@ struct Inner {
     overcommit: Mutex<(Option<u64>, u64)>,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
+    /// AMD RDNA4 (gfx12xx, RX 9000): single-token MoE down projections take the split path (moe_gemv + moe_combine),
+    /// not the fused moe_down_combine, whenever the combine may wait for the CPU worker (`Vk::moe_down_combine`).
+    gfx12: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Whether compute pipelines may request an explicit subgroup size.
@@ -333,7 +342,7 @@ struct Inner {
     /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
     /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
     dp4: bool,
-    /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
+    /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `MAILBOX_AMD`, the error words `BAR_AMD`).
     amd_coherent: bool,
     /// An AMD GPU without it: the CPU expert mailbox cannot work (the GPU caches it), so a timeout names the fix.
     amd_plain: bool,
@@ -819,6 +828,7 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         // attn_sel_cm.
         let vote = sg_ops.contains(vk::SubgroupFeatureFlags::VOTE);
+        let gfx12 = dev_props.vendor_id == 0x1002 && !igpu && ["GFX12", "RX 9"].iter().any(|k| name_up.contains(k));
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         // Int8-dot QK prefill attention (STRATA_VK_ATTN_DOTK): one family gate, one kernel
@@ -960,7 +970,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, gfx11, fast_sum, fuse_down, gfx12, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -2379,9 +2389,11 @@ impl Backend for Vk {
     fn moe_explicit_handoff(&self) -> bool { self.0.igpu && !self.0.amd_coherent }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
 
-    /// Device memory mapped through the BAR (`BAR`, or `BAR_AMD`).
+    /// With VK_AMD_device_coherent_memory, host memory the GPU does not cache (`MAILBOX_AMD`); else device memory
+    /// mapped through the BAR (`BAR`). `STRATA_VK_MAILBOX=bar` keeps the BAR (`BAR_AMD`) on AMD too.
     fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
-        let (b, p) = self.buf(4 * words.max(1), if self.0.amd_coherent { BAR_AMD } else { BAR })?;
+        let bar = std::env::var("STRATA_VK_MAILBOX").is_ok_and(|v| v == "bar");
+        let (b, p) = self.buf(4 * words.max(1), if !self.0.amd_coherent { BAR } else if bar { BAR_AMD } else { MAILBOX_AMD })?;
         Ok((b, p.cast()))
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }
@@ -3111,7 +3123,12 @@ impl Backend for Vk {
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+        // RDNA4 with a CPU part (mb != 0): the fused kernel's workgroups wait for the CPU worker inside the GEMV dispatch,
+        // while split the GEMV overlaps the worker and only moe_combine's 8 workgroups wait. RX 9070 XT, Qwen4-35B-A3B,
+        // ~90 % expert hits, --mtp 0: decode +7-10 %. The GEMV itself is not the cost: it reads at ~90 % of the bandwidth
+        // either way; the time over that is the wait for the worker.
+        let split = self.0.gfx12 && mb != 0;
+        if split || t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || !self.0.fuse_down {  // t > 1 deduplicates shared experts across tokens in moe_gemv
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
