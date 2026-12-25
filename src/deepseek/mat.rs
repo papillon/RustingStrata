@@ -1766,25 +1766,36 @@ pub(crate) mod dev {
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
         pub fn upload(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(data, data, ty, rows, cols, scale, false)
+            self.upload_any(data, data, ty, rows, cols, scale, false, false)
         }
         /// `upload` of bytes on the heap (a load-time repack): the CPU paths read them after the upload, so they are
         /// never dropped like the pages of a mapped file. `src` is the mapped tensor they were made from: the copy is
         /// found again under it, so a second model of the same file shares it instead of uploading its own repack, and
         /// a heap address used again after a model is gone never finds that model's copy.
         pub fn upload_heap(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
-            self.upload_any(src, data, ty, rows, cols, scale, true)
+            self.upload_any(src, data, ty, rows, cols, scale, true, false)
         }
-        fn upload_any(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+        /// `upload`, or with `heap` `upload_heap`, of a matrix whose prompt products may take x in 8 bits: an MXFP8 one goes up as
+        /// `GgmlType::MXFP8Tiles` where the card has the kernels.
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_f8x(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
+            self.upload_any(src, data, ty, rows, cols, scale, heap, true)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn upload_any(&mut self, src: &[u8], data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool, tiles: bool) -> Option<u32> {
             let key = (src.as_ptr() as usize, src.len());
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
             let d = self.pick(data.len());
-            let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
+            let tiles = (tiles && ty == GgmlType::MXFP8 && crate::quant::mxfp8_tiles_ok(rows, cols) && self.parts[d].be.mxfp8_tiles_ok())
+                .then(|| crate::quant::mxfp8_tiles(data, rows, cols));
+            let (up, uty, uheap) = tiles.as_ref().map_or((data, ty, heap), |t| (&t[..], GgmlType::MXFP8Tiles, true));
+            let id = match self.upload_dense(d, up, uty, rows, cols, scale, uheap) {
                 Some(id) => id,
-                None => self.upload_to(d, data, ty, rows, cols, scale, heap)?,
+                None => self.upload_to(d, up, uty, rows, cols, scale, uheap)?,
             };
+            if tiles.is_some() { if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) } }
             self.uploaded.insert(key, id);
             Some(id)
         }
@@ -2371,10 +2382,14 @@ pub(crate) mod dev {
         }
         fn tensors_on(p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
             let (b, ptrs) = Self::weights_on(p, sides)?;
-            Some((b, Self::as_tensors(sides, ptrs)))
+            Some((b, Self::as_tensors(p, sides, ptrs)))
         }
-        fn as_tensors(sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
-            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect()
+        fn as_tensors(p: &Part, sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
+            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| {
+                // A resident matrix as it lies on the card, which may differ from the file (`GgmlType::MXFP8Tiles`).
+                let ty = m.gpu.filter(|&g| g != STAGED && gpu_of(g) == p.index).and_then(|g| p.ts.get((g & (1 << SHIFT) - 1) as usize)).map_or(m.ty, |t| t.ty);
+                GpuTensor::new(ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)
+            }).collect()
         }
         /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
         /// first value; the caller keeps it until the results are read): one allocation for the chunk, because an
@@ -2524,7 +2539,7 @@ pub(crate) mod dev {
                 let mut slots = p.slots.lock().unwrap();
                 if slots.len() < bytes { *slots = p.be.alloc(bytes).ok()?; }
                 let ptrs = Self::stage_weights_on(p, &sides, &slots, 0)?;
-                (slots.clone(), Self::as_tensors(&sides, ptrs))
+                (slots.clone(), Self::as_tensors(p, &sides, ptrs))
             } else {
                 Self::tensors_on(p, &sides)?
             };

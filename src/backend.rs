@@ -702,6 +702,8 @@ pub trait Backend: Send {
     fn moe_f8(&self, _tiles: u64, _n_tiles: usize, _big: bool, _rows: usize, _cols: usize, _x: u64, _xs: usize, _s: u64, _xrow: u64, _y: u64, _ys: usize, _lim: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: moe_f8 not implemented", self.name())
     }
+    /// Whether `gemm_dense` and `gemvn` take `GgmlType::MXFP8Tiles`: x rounded to E4M3 in `gemm_dense`.
+    fn mxfp8_tiles_ok(&self) -> bool { false }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).

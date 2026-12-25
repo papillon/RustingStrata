@@ -8,7 +8,9 @@ use half::{bf16, f16};
 use tables::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4, MXFP8 }
+pub enum GgmlType { F32, F16, BF16, F8E4M3, Q1_0, Q2_0, PQ2_0, TQ1_0, TQ2_0, PTQ1_0, PTQ1R, TQ2T, TQK6, TQK7, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q8K, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, MXFP4, NVFP4, MXFP8,
+    /// An MXFP8 matrix as the card's dense fast-mode kernels take it (`mxfp8_tiles`). Only in VRAM: no type id, no CPU path.
+    MXFP8Tiles }
 use GgmlType::*;
 
 impl GgmlType {
@@ -40,22 +42,22 @@ impl GgmlType {
     }
     /// A GPU matvec of this type reads its input as floats, not as int8: the float types (F16 is uploaded as F32)
     /// and the trellis types, whose codebook is not on an int8 grid (as int8 its values are 0.8% off).
-    pub fn float_x(self) -> bool { matches!(self, F32 | BF16 | F8E4M3 | MXFP8 | TQ2T | TQK6 | TQK7) }
-    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 | MXFP8 => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
+    pub fn float_x(self) -> bool { matches!(self, F32 | BF16 | F8E4M3 | MXFP8 | MXFP8Tiles | TQ2T | TQK6 | TQK7) }
+    pub const fn block_elems(self) -> usize { match self { F32 | F16 | BF16 | F8E4M3 => 1, Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4NL | MXFP4 | MXFP8 | MXFP8Tiles => 32, Q2_0 | NVFP4 => 64, Q1_0 | PQ2_0 | PTQ1_0 | PTQ1R | TQ2T | TQK6 | TQK7 => 128, _ => 256 } }
     pub const fn block_bytes(self) -> usize {
         match self {
             F32 => 4, F16 => 2, BF16 => 2, F8E4M3 => 1, Q1_0 | Q2_0 => 18, PQ2_0 => 34, TQ1_0 => 54, TQ2_0 => 66, PTQ1_0 => 28, PTQ1R => 34, TQ2T => 34, TQK6 => 26, TQK7 => 30, Q4_0 => 18, Q4_1 => 20, Q5_0 => 22, Q5_1 => 24, Q8_0 => 34, Q8_1 => 36, Q8K => 292, Q2K => 84, Q3K => 110, Q4K => 144, Q5K => 176, Q6K => 210,
-            IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36, MXFP8 => 33,
+            IQ1S => 50, IQ1M => 56, IQ2XXS => 66, IQ2XS => 74, IQ2S => 82, IQ3XXS => 98, IQ3S => 110, IQ4XS => 136, IQ4NL => 18, MXFP4 => 17, NVFP4 => 36, MXFP8 | MXFP8Tiles => 33,
         }
     }
     /// Backend `backend` ("cuda", "hip" or "vulkan") has kernels for this type. F16 has none: `Backend::upload` converts
     /// it to F32, which holds its values exactly. MXFP4 has kernels on CUDA, Vulkan and HIP. MXFP8 runs on Vulkan only.
-    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K) && (!matches!(self, MXFP4) || matches!(backend, "vulkan" | "hip" | "cuda")) && (self != MXFP8 || backend == "vulkan") }
-    pub fn row_bytes(self, n: u64) -> usize { n as usize / self.block_elems() * self.block_bytes() }
+    pub fn gpu(self, backend: &str) -> bool { !matches!(self, F16 | Q1_0 | PQ2_0 | PTQ1R | Q8_1 | Q8K | MXFP8Tiles) && (!matches!(self, MXFP4) || matches!(backend, "vulkan" | "hip" | "cuda")) && (self != MXFP8 || backend == "vulkan") }
+    pub fn row_bytes(self, n: u64) -> usize { if self == MXFP8Tiles { n as usize + 4 } else { n as usize / self.block_elems() * self.block_bytes() } }
     pub fn name(self) -> &'static str {
         match self {
             F32 => "F32", F16 => "F16", BF16 => "BF16", F8E4M3 => "F8_E4M3", Q1_0 => "Q1_0", PQ2_0 => "PQ2_0", Q2_0 => "Q2_0", TQ1_0 => "TQ1_0", TQ2_0 => "TQ2_0", PTQ1_0 => "PTQ1_0", PTQ1R => "PTQ1_0R", TQ2T => "TQ2_T", TQK6 => "TQK6", TQK7 => "TQK7", Q4_0 => "Q4_0", Q4_1 => "Q4_1", Q5_0 => "Q5_0", Q5_1 => "Q5_1", Q8_0 => "Q8_0", Q8_1 => "Q8_1", Q8K => "Q8_K", Q2K => "Q2_K", Q3K => "Q3_K", Q4K => "Q4_K",
-            Q5K => "Q5_K", Q6K => "Q6_K", IQ1S => "IQ1_S", IQ1M => "IQ1_M", IQ2XXS => "IQ2_XXS", IQ2XS => "IQ2_XS", IQ2S => "IQ2_S", IQ3XXS => "IQ3_XXS", IQ3S => "IQ3_S", IQ4XS => "IQ4_XS", IQ4NL => "IQ4_NL", MXFP4 => "MXFP4", NVFP4 => "NVFP4", MXFP8 => "MXFP8",
+            Q5K => "Q5_K", Q6K => "Q6_K", IQ1S => "IQ1_S", IQ1M => "IQ1_M", IQ2XXS => "IQ2_XXS", IQ2XS => "IQ2_XS", IQ2S => "IQ2_S", IQ3XXS => "IQ3_XXS", IQ3S => "IQ3_S", IQ4XS => "IQ4_XS", IQ4NL => "IQ4_NL", MXFP4 => "MXFP4", NVFP4 => "NVFP4", MXFP8 => "MXFP8", MXFP8Tiles => "MXFP8 in tiles",
         }
     }
 }
@@ -126,6 +128,7 @@ pub fn dequant_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
             Q8K => unpack_q8k(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             MXFP4 => unpack_mxfp4(blk, |i, q, d, m| y[i] = affine_value(q, d, m)),
             MXFP8 => mxfp8(blk, y),
+            MXFP8Tiles => panic!("MXFP8 in tiles has no rows to read"),
             Q2K => q2k(blk, y), Q3K => q3k(blk, y), Q4K => q4k(blk, y), Q5K => q5k(blk, y), Q6K => q6k(blk, y),
             IQ1S => iq1s(blk, y), IQ1M => iq1m(blk, y), IQ2XXS => iq2xxs(blk, y), IQ2XS => iq2xs(blk, y), IQ2S => iq2s(blk, y), IQ3XXS => iq3xxs(blk, y), IQ3S => iq3s(blk, y), IQ4XS => iq4xs(blk, y), IQ4NL => iq4nl(blk, y), NVFP4 => nvfp4(blk, y),
         }
@@ -830,6 +833,41 @@ pub fn bf16_blocks_to_mxfp8_lossy(bf16: &[u8], out: &mut [u8]) -> bool {
     }
     true
 }
+
+/// Whether `mxfp8_tiles` takes a `rows` x `cols` matrix.
+pub fn mxfp8_tiles_ok(rows: usize, cols: usize) -> bool { rows > 0 && cols > 0 && rows % 128 == 0 && cols % 128 == 0 }
+
+/// An MXFP8 matrix as `GgmlType::MXFP8Tiles`: tiles of 16 rows, in each the runs of 16 columns one after another, a run 16 rows
+/// of 16 E4M3 codes; then a float scale a row. A row has one power of two in place of one per 32 values: the smallest that keeps
+/// its largest value below 256 in codes. Codes that fall below 2^-6 for it round to the subnormals (nearest even).
+pub fn mxfp8_tiles(w: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    use rayon::prelude::*;
+    assert!(mxfp8_tiles_ok(rows, cols) && w.len() == rows * cols / 32 * 33);
+    // to[s + 15][q]: code q under a scale 2^s times its own.
+    let to: Vec<[u8; 256]> = (-15i32..=48).map(|s| std::array::from_fn(|q| {
+        if q & 0x7F == 0x7F { return 0; }
+        let c = e4m3_code_rne((f8_e4m3_to_f32(q as u8 & 0x7F) as f64 * 2f64.powi(-s)) as f32);
+        if c == 0 { 0 } else { c | q as u8 & 0x80 }
+    })).collect();
+    let (rb, mut out) = (cols / 32 * 33, vec![0u8; rows * cols + 4 * rows]);
+    let (codes, scales) = out.split_at_mut(rows * cols);
+    codes.par_chunks_mut(16 * cols).zip(scales.par_chunks_mut(64)).enumerate().for_each(|(t, (dst, sc))| for r in 0..16 {
+        let row = &w[(16 * t + r) * rb..][..rb];
+        // The largest code exponent the row reaches under scale 2^0.
+        let top = row.chunks_exact(33).filter_map(|b| {
+            let m = b[1..].iter().map(|q| q & 0x7F).filter(|&q| q != 0x7F).max()?;
+            (m != 0).then_some(b[0] as i32 + (m >> 3) as i32)
+        }).max();
+        let s = top.map_or(127, |t| (t - 14).max(1));
+        sc[4 * r..4 * r + 4].copy_from_slice(&e8m0_to_f32(s as u8).to_le_bytes());
+        for (b, blk) in row.chunks_exact(33).enumerate() {
+            let m = &to[((s - blk[0] as i32).clamp(-15, 48) + 15) as usize];
+            for h in 0..2 { for k in 0..16 { dst[512 * b + 256 * h + 16 * r + k] = m[blk[1 + 16 * h + k] as usize]; } }
+        }
+    });
+    out
+}
+
 /// NVFP4: 64 values as four sub-blocks of 16, each with a UE4M3 scale `d[s]`, then 32 bytes of E2M1 codes.
 fn nvfp4(b: &[u8], y: &mut [f32]) {
     unpack_nvfp4(b, |i, code, scale, offset| y[i] = affine_value(code, scale, offset));

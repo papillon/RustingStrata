@@ -345,7 +345,7 @@ STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9
 
 #### Vulkan fast mode prompts
 
-With `STRATA_NEMO_FAST=1` on Vulkan, prompt chunks keep their streams, activations and expert choice on the card.
+With `STRATA_NEMO_FAST=1` on Vulkan, prompt chunks keep their streams, activations and expert choice on the card. Where the card multiplies 8-bit floats (RDNA4), the shared experts, the dense FFN and the inputs of the recurrent layers round their input to E4M3 if their weights are MXFP8, so prompts round differently from the default path.
 Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the same model.
 
 - The router reads the streams before a layer's mixer, so it runs first and the host prepares the expert call meanwhile.
