@@ -1,0 +1,16 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// The second half of a LoRA's step beside a matrix product, y += B (A x), after Basalt's adapter kernel (MIT,
+// src/kernels/cuda/adapter.cu): token t (workgroup y) adds B[row] . z[t] to each of its `rows` outputs, z = A x. B is
+// [rows][bs] with the adapter's strength folded in, bs and zs multiples of 4; `rank` a multiple of 4, padded with zeros.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { V4 b; V4 z; F32 y; uint rank; uint bs; uint zs; uint ys; uint rows; } p;
+void main() {
+    uint row = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
+    uint bo = row * (p.bs / 4), zo = t * (p.zs / 4);
+    float s = 0.0;
+    for (uint k = 0; k < p.rank / 4; k++) s += dot(p.b.v[bo + k], p.z.v[zo + k]);
+    p.y.v[t * p.ys + row] += s;
+}

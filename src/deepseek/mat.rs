@@ -1979,6 +1979,38 @@ pub(crate) mod dev {
             self.uploaded.insert(key, id);
             Some(id)
         }
+        /// Whether the matrix of the mapped tensor `src` has a copy on the first card.
+        pub(crate) fn has_matrix(&self, src: &[u8]) -> bool { self.uploaded.get(&(src.as_ptr() as usize, src.len())).is_some_and(|&id| gpu_of(id) == 0) }
+        /// Put a LoRA beside the matrix of the mapped tensor `src` (None: take it off): the factors `a` [rank][cols] and `b`
+        /// [rows][rank], strength included. Every product with the matrix on the card adds it from then on. `same`: an A already
+        /// on the card with these values. Counted against the weight budget. Returns the A; an error when the matrix is not on
+        /// the first card or the factors find no room.
+        pub(crate) fn set_adapter(&mut self, src: &[u8], factors: Option<(&[f32], &[f32], usize)>, same: Option<GpuTensor>) -> anyhow::Result<Option<GpuTensor>> {
+            use crate::backend::Adapter;
+            let id = self.uploaded.get(&(src.as_ptr() as usize, src.len())).copied().filter(|&id| gpu_of(id) == 0);
+            let (Some(id), Some(p)) = (id, self.parts.first_mut()) else {
+                anyhow::ensure!(factors.is_none(), "the matrix is not on the card");
+                return Ok(None);
+            };
+            let i = (id & (1 << SHIFT) - 1) as usize;
+            let Some((a, b, rank)) = factors else { p.ts[i].adapter = None; return Ok(None) };
+            let (rows, cols, pad) = (p.ts[i].rows, p.ts[i].cols, rank.next_multiple_of(Adapter::RANK_PAD));
+            anyhow::ensure!(a.len() == rank * cols && b.len() == rows * rank, "the factors do not fit a {rows} x {cols} matrix");
+            let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            let mut up = |v: &[f32], rows: usize, cols: usize| -> anyhow::Result<GpuTensor> {
+                p.bytes += 4 * v.len();
+                p.be.upload(&Tensor { ty: GgmlType::F32, cols, rows, data: &bytes(v), scale: 1.0 })
+            };
+            let a = match same {
+                Some(t) => t,
+                None => { let mut v = a.to_vec(); v.resize(pad * cols, 0.0); up(&v, pad, cols)? }
+            };
+            let mut v = vec![0f32; rows * pad];
+            for (d, s) in v.chunks_exact_mut(pad).zip(b.chunks_exact(rank)) { d[..rank].copy_from_slice(s); }
+            let b = up(&v, rows, pad)?;
+            p.ts[i].adapter = Some(std::sync::Arc::new(Adapter { a: a.clone(), b, rank }));
+            Ok(Some(a))
+        }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
         /// The last use of the VRAM slot of the expert matrix at `data` and its device address; None without one.
         /// The device address and bytes of a resident matrix (`gpu` kind on the first device), for cache prefetching.
@@ -2782,8 +2814,9 @@ pub(crate) mod dev {
         fn as_tensors(p: &Part, sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
             sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| {
                 // A resident matrix as it lies on the card, which may differ from the file (`GgmlType::MXFP8Tiles`).
-                let ty = m.gpu.filter(|&g| g != STAGED && gpu_of(g) == p.index).and_then(|g| p.ts.get((g & (1 << SHIFT) - 1) as usize)).map_or(m.ty, |t| t.ty);
-                GpuTensor::new(ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)
+                let on = m.gpu.filter(|&g| g != STAGED && gpu_of(g) == p.index).and_then(|g| p.ts.get((g & (1 << SHIFT) - 1) as usize));
+                GpuTensor::new(on.map_or(m.ty, |t| t.ty), m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)
+                    .with_adapter(on.and_then(|t| t.adapter.clone()))
             }).collect()
         }
         /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
@@ -3933,7 +3966,10 @@ pub(crate) mod dev {
                 });
                 r.ok()?;
             } else {
-                for (i, (yo, st)) in outs.iter().enumerate() { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0).ok()?; }
+                p.be.adapters_after(&mut || {
+                    for (i, (yo, st)) in outs.iter().enumerate() { p.be.gemm_dense(&ts[i], nt, x, n_in, *yo, *st, 0)?; }
+                    Ok(())
+                }).ok()?;
             }
             if let Some(mid) = mid {
                 // conv_chunk and the old-state copy both read the old conv state; the two state updates write disjoint

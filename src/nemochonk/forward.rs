@@ -907,6 +907,8 @@ impl<'a> NemoModel<'a> {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
         let out_w = load(g, "output.weight", &packs)?;
+        // Before the expert cache takes the room that is left.
+        super::lora::attach(g)?;
         let homes = if arena > 0 { expert_homes(layers.iter_mut().enumerate().map(|(il, l)| (g, il, l)).chain(mtp.as_mut().map(|m| (head.unwrap_or(g), head_il, &mut m.layer))), arena, cfg.n_expert) } else { vec![] };
         // On the card's prompt path the expert cache's slots go in an arena (`Dev::tier_open`): the attention's rows take room
         // from its end, and with every expert in host memory the card copies from a prompt borrows it (`lend_begin`).
@@ -2947,7 +2949,10 @@ impl<'a> NemoModel<'a> {
                     })?;
                     if sel_on { dense(&ts[4], c.upd.addr(), n, addr(4), widths[4])?; }
                 } else {
-                    for i in 0..4 { dense(&ts[i], c.cur.addr(), n, addr(i), widths[i])?; }
+                    p.be.adapters_after(&mut || {
+                        for i in 0..4 { dense(&ts[i], c.cur.addr(), n, addr(i), widths[i])?; }
+                        Ok(())
+                    })?;
                     if sel_on {
                         p.be.vit_norm(c.cur.addr(), c.upd.addr(), dkv.qw.addr(), dkv.qb.addr(), nt, n, cfg.norm_eps)?;
                         dense(&ts[4], c.upd.addr(), n, addr(4), widths[4])?;

@@ -41,13 +41,25 @@ pub struct GpuTensor {
     pub cols: usize,
     pub ptr: u64,
     pub scale: f32,
+    /// A LoRA whose step the Vulkan backend adds to every product with this matrix; the other backends do not read it.
+    pub adapter: Option<std::sync::Arc<Adapter>>,
     _buf: Buf,
+}
+
+/// The factors of a LoRA beside a matrix W: a product y = W x becomes y = W x + B (A x). `a` is [`rank` padded to a multiple of
+/// `RANK_PAD`][cols], `b` [rows][the same padding], both F32 with zeros in the padding and the strength folded into `b`.
+pub struct Adapter { pub a: GpuTensor, pub b: GpuTensor, pub rank: usize }
+
+impl Adapter {
+    /// The prompt GEMM reads its columns in steps of 64.
+    pub const RANK_PAD: usize = 64;
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, adapter: None, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
+    pub fn with_adapter(mut self, adapter: Option<std::sync::Arc<Adapter>>) -> GpuTensor { self.adapter = adapter; self }
     /// The buffer that holds the tensor.
     pub fn buf(&self) -> &Buf { &self._buf }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
@@ -357,6 +369,9 @@ pub trait Backend: Send {
     /// Queue the ops of `f`, none of which reads what another writes, with no ordering among them (Vulkan: no
     /// barriers between them); ops after the batch see all their results.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// The ops of `f` in order; the LoRA steps of its products (`GpuTensor::adapter`) follow together, so nothing in `f` may
+    /// read a product's output.
+    fn adapters_after(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Whether the ops of a `batch` run beside each other (CUDA: two streams, Vulkan: no barriers). Where they do not,
     /// the forward may merge a batched GEMV into an earlier launch instead.
     fn batch_overlaps(&self) -> bool { false }

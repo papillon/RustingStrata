@@ -926,6 +926,7 @@ impl Engine {
         if arch == rusting_strata::nemochonk::ARCH {
             rusting_strata::nemochonk::forward::set_chunk(nemo_chunk(self.chunk));
             rusting_strata::nemochonk::forward::set_mtp_file(self.mtp_model.as_deref());
+            rusting_strata::nemochonk::lora::set_loras(self.lora_specs());
         }
         let reserve_vk = rusting_strata::deepseek::mat::reserve_vulkan_for(arch, ctx_vk, g.moe.arena);
         if !self.margin_given() {
@@ -1385,7 +1386,7 @@ impl Engine {
     fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
-        if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
+        if !self.lora.is_empty() && arch != rusting_strata::nemochonk::ARCH { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         #[cfg(feature = "cvec")]
         if !matches!(arch, "gemma4" | "glm5-next" | "deepseek41" | rusting_strata::hy4::ARCH)
             && (!self.control_vector.is_empty() || !self.control_vector_scaled.is_empty())

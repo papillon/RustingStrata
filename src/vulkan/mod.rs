@@ -112,6 +112,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("hy4_attn", include_bytes!("spv/hy4_attn.spv")),
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
+    ("lora_add", include_bytes!("spv/lora_add.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
@@ -173,9 +174,15 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the scratch of `qsa_select_m`
-/// (made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, std::sync::OnceLock<Buf>, std::sync::OnceLock<Buf>);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), the scratch of `qsa_select_m`
+/// (made at first use), and the LoRA steps still to queue.
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, std::sync::OnceLock<Buf>, std::sync::OnceLock<Buf>, Mutex<LoraSteps>);
+
+/// The steps y += B (A x) of matrices with a LoRA (`GpuTensor::adapter`) whose products are queued: those of one `batch` or
+/// `adapters_after` go out together behind it, every A x first (once where several matrices share A and x), then every B.
+#[derive(Default)]
+struct LoraSteps { hold: bool, todo: Vec<LoraStep>, z: Option<Buf> }
+struct LoraStep { f: Arc<crate::backend::Adapter>, x: u64, xs: usize, y: u64, ys: usize, nt: usize }
 
 /// Bytes of the E4M3 rows of x for `gemm_f8d` (`Vk::gemm_tiles`), after them a scale for each of `F8D_ROWS` rows.
 const F8D_X: usize = 32 << 20;
@@ -993,6 +1000,7 @@ impl Vk {
             Default::default(),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -1782,6 +1790,112 @@ impl Vk {
     }
 }
 
+impl Vk {
+    /// The LoRA of `w`, if it has one, after its product y[t] = W x[t] of `nt` rows: at once, or behind the open batch.
+    fn lora_step(&self, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, nt: usize) -> anyhow::Result<()> {
+        let Some(f) = &w.adapter else { return Ok(()) };
+        let batch = self.0.st().batch;
+        let mut l = self.8.lock().unwrap();
+        l.todo.push(LoraStep { f: f.clone(), x, xs, y, ys, nt });
+        if batch || l.hold { return Ok(()); }
+        drop(l);
+        self.lora_steps()
+    }
+
+    /// Queue the LoRA steps that wait. Up to `TMAX` rows run as GEMVs with F32 sums, more as the prompt's GEMM.
+    fn lora_steps(&self) -> anyhow::Result<()> {
+        let mut l = self.8.lock().unwrap();
+        if l.todo.is_empty() { return Ok(()); }
+        let todo = std::mem::take(&mut l.todo);
+        // Where the A x of each step goes in `z`, rows of A's padded rank apart: the same place for the same product.
+        let (mut at, mut end): (Vec<(usize, bool)>, usize) = (Vec::with_capacity(todo.len()), 0);
+        for (i, s) in todo.iter().enumerate() {
+            let same = |o: &LoraStep| (o.f.a.ptr, o.x, o.xs, o.nt) == (s.f.a.ptr, s.x, s.xs, s.nt);
+            match todo[..i].iter().position(same) {
+                Some(j) => at.push((at[j].0, false)),
+                None => { at.push((end, true)); end += 4 * s.f.a.rows * s.nt; }
+            }
+        }
+        if l.z.as_ref().is_none_or(|z| z.len() < end) { l.z = None; l.z = Some(self.alloc(end)?); }
+        let z = l.z.as_ref().unwrap().addr();
+        let gemv = |s: &LoraStep| s.nt <= crate::cpu_worker::TMAX;
+        let run = |b: bool| -> anyhow::Result<()> {
+            for (s, &(o, own)) in todo.iter().zip(&at) {
+                let (f, z, pad) = (&s.f, z + o as u64, s.f.a.rows);
+                match (b, gemv(s)) {
+                    (false, _) if !own => {}
+                    (false, true) => {
+                        let a = GpuTensor::new(f.a.ty, f.rank.next_multiple_of(4), f.a.cols, f.a.buf().clone());
+                        self.gemv_plain(&a, s.x, s.xs, 0, z, pad, s.nt)?;
+                    }
+                    (false, false) => self.gemm_plain(&f.a, s.nt, s.x, s.xs, z, pad, 0)?,
+                    (true, true) => self.run("lora_add", &[], [f.b.rows.div_ceil(256), s.nt, 1], &[&f.b.ptr, &z, &s.y,
+                        &(f.rank.next_multiple_of(4) as u32), &(pad as u32), &(pad as u32), &(s.ys as u32), &(f.b.rows as u32)])?,
+                    (true, false) => self.gemm_plain(&f.b, s.nt, z, pad, s.y, s.ys, 2)?,
+                }
+            }
+            Ok(())
+        };
+        for b in [false, true] {
+            self.0.st().batch = true;
+            let r = run(b);
+            let mut st = self.0.st();
+            st.batch = false;
+            let cb = self.0.cb(&mut st)?;
+            self.0.barrier(cb, false);
+            r?;
+        }
+        Ok(())
+    }
+
+    /// `gemm_dense` without a LoRA.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_plain(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if matches!(w.ty, GgmlType::MXFP8 | GgmlType::MXFP8Tiles) { self.whole(w)?; }
+        if w.ty == GgmlType::MXFP8Tiles {
+            ensure!(act == 0, "gemm_f8d: activation {act}");
+            return self.gemm_tiles(w, n, x, x_stride, y, y_stride);
+        }
+        if act == 0 && self.gemm_h(w, n, x, x_stride, y, y_stride)? { return Ok(()); }
+        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+    }
+
+    /// `gemvq` without a LoRA.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_plain(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
+        if matches!(w.ty, GgmlType::MXFP8 | GgmlType::MXFP8Tiles) { self.whole(w)?; }
+        if w.ty == GgmlType::MXFP8Tiles {
+            // As gemv_f8 below: 16 rows, a tile, a workgroup.
+            let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
+            let spec = [0, 0, 0, 0, 0, nt as u32, 32 * wpb as u32, r as u32];
+            return self.run("gemv_f8t", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &(w.cols as u32), &(w.rows as u32), &w.scale]);
+        }
+        let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        if w.ty == GgmlType::MXFP8 {
+            // Two rows a subgroup and 8 subgroups a workgroup; a few-row matrix (a latency-bound call) one row a
+            // workgroup, to spread over more of the GPU.
+            let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
+            let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
+            return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+        }
+        if w.ty.float_x() {
+            // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
+            let wpb = if w.rows >= 4096 { 8 } else { 1 };
+            let spec = [&spec[..], &[32 * wpb as u32]].concat();
+            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+        }
+        let xq = if xq != 0 { xq } else {
+            ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
+            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
+            self.1.addr()
+        };
+        let split = self.gemv_split(w.rows, w.cols);
+        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+    }
+}
+
 /// Vulkan's QSA gather threshold: `STRATA_VK_QSA_GATHER=N` must be set to a positive position (opt-in; unset, zero
 /// or an invalid value keeps the tile sweep), and the K/V cache must be one the gather reads.
 fn vk_qsa_gather_min(value: Option<&str>, has: bool) -> Option<usize> {
@@ -1885,6 +1999,7 @@ impl Backend for Vk {
             self.2.clone(),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),
@@ -2122,7 +2237,19 @@ impl Backend for Vk {
         st.batch = false;
         let cb = self.0.cb(&mut st)?;
         self.0.barrier(cb, false);
-        r
+        drop(st);
+        if r.is_err() { self.8.lock().unwrap().todo.clear(); }
+        r.and_then(|()| self.lora_steps())
+    }
+    fn adapters_after(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.8.lock().unwrap().hold = true;
+        let r = f();
+        {
+            let mut l = self.8.lock().unwrap();
+            l.hold = false;
+            if r.is_err() { l.todo.clear(); }
+        }
+        r.and_then(|()| self.lora_steps())
     }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
     fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
@@ -2414,13 +2541,9 @@ impl Backend for Vk {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        if matches!(w.ty, GgmlType::MXFP8 | GgmlType::MXFP8Tiles) { self.whole(w)?; }
-        if w.ty == GgmlType::MXFP8Tiles {
-            ensure!(act == 0, "gemm_f8d: activation {act}");
-            return self.gemm_tiles(w, n, x, x_stride, y, y_stride);
-        }
-        if act == 0 && self.gemm_h(w, n, x, x_stride, y, y_stride)? { return Ok(()); }
-        self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
+        ensure!(act == 0 || w.adapter.is_none(), "gemm_dense: activation {act} on a matrix with a LoRA");
+        self.gemm_plain(w, n, x, x_stride, y, y_stride, act)?;
+        self.lora_step(w, x, x_stride, y, y_stride, n)
     }
     fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }
 
@@ -2436,6 +2559,8 @@ impl Backend for Vk {
         self.run("gemv_f2", &spec, [a.rows + b.rows, 1, 1], &[&a.ptr, &b.ptr, &x, &ya, &yb,
             &(x_stride as u32), &(ya_stride as u32), &(yb_stride as u32), &(a.cols as u32), &(a.rows as u32), &(b.rows as u32),
             &a.scale, &b.scale, &(a.rows as u32)])?;
+        self.lora_step(a, x, x_stride, ya, ya_stride, nt)?;
+        self.lora_step(b, x, x_stride, yb, yb_stride, nt)?;
         Ok(true)
     }
     fn prefetch(&self, addr: u64, bytes: usize, sink: u64) -> anyhow::Result<()> {
@@ -2450,36 +2575,8 @@ impl Backend for Vk {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
-        if matches!(w.ty, GgmlType::MXFP8 | GgmlType::MXFP8Tiles) { self.whole(w)?; }
-        if w.ty == GgmlType::MXFP8Tiles {
-            // As gemv_f8 below: 16 rows, a tile, a workgroup.
-            let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
-            let spec = [0, 0, 0, 0, 0, nt as u32, 32 * wpb as u32, r as u32];
-            return self.run("gemv_f8t", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &(w.cols as u32), &(w.rows as u32), &w.scale]);
-        }
-        let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
-        if w.ty == GgmlType::MXFP8 {
-            // Two rows a subgroup and 8 subgroups a workgroup; a few-row matrix (a latency-bound call) one row a
-            // workgroup, to spread over more of the GPU.
-            let (wpb, r) = if w.rows >= 2048 { (8, 2) } else { (1, 1) };
-            let spec = [&spec[..], &[32 * wpb as u32, r as u32]].concat();
-            return self.run("gemv_f8", &spec, [w.rows.div_ceil(wpb * r), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
-        }
-        if w.ty.float_x() {
-            // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
-            let wpb = if w.rows >= 4096 { 8 } else { 1 };
-            let spec = [&spec[..], &[32 * wpb as u32]].concat();
-            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
-        }
-        let xq = if xq != 0 { xq } else {
-            ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
-            self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
-            self.1.addr()
-        };
-        let split = self.gemv_split(w.rows, w.cols);
-        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [w.rows.div_ceil(8 / split as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        self.gemv_plain(w, x, x_stride, xq, y, y_stride, nt)?;
+        self.lora_step(w, x, x_stride, y, y_stride, nt)
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
@@ -2496,14 +2593,16 @@ impl Backend for Vk {
         let split = self.gemv_split(a.rows + b.rows, a.cols);
         let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
-            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
+            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])?;
+        self.lora_step(a, x, x_stride, ya, a.rows, nt)?;
+        self.lora_step(b, x, x_stride, yb, b.rows, nt)
     }
     fn supports_gemv_rows(&self) -> bool { true }
     fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
         self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)
     }
     fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64, nt: usize) -> anyhow::Result<()> {
-        ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
+        ensure!(!w.ty.float_x() && w.adapter.is_none(), "gemv_rows: float weights or a LoRA unsupported");
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         let xq = if xq != 0 { xq } else {
