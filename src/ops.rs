@@ -645,10 +645,15 @@ impl Sampler {
         let tail = ch.remainder().iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
         let m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
             .into_iter().fold(tail, f32::max);
+        self.cands_from(m, logits.iter().copied().enumerate())
+    }
+
+    /// `cands` from the logits' maximum `m` and the (token, logit) pairs.
+    fn cands_from(&self, m: f32, logits: impl Iterator<Item = (usize, f32)>) -> Vec<(usize, f32)> {
         let lo = m - 21.0 * self.temp;
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
-        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
-            .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        let mut c: Vec<(usize, f32)> = logits.filter(|x| x.1 >= lo)
+            .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
         self.filter_candidates(&mut c);
         c
     }

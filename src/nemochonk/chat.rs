@@ -247,8 +247,9 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
-/// model ended the reply itself (EOS). Plain greedy with no grammar: each step drafts the token after its own with the
-/// MTP block and checks both in one trunk pass, so an accepted draft is a token for free. Where the card has no room for
+/// model ended the reply itself (EOS). With the MTP block each step drafts the token after its own and runs both in one
+/// trunk pass; the sampler then takes that token from its logits as without a draft, whatever its settings, and where it
+/// takes the drafted one the next pass is saved. Where the card has no room for
 /// the next token the reply ends as at the context's end; the error says what is missing.
 fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool, Option<anyhow::Error>) {
     let eos = tok.eos_ids();
@@ -256,26 +257,30 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
-    // Greedy without penalties or grammar: the draft block's token can be checked against the trunk's argmax; sampled
-    // replies keep the plain path until sampling verification.
+    // Greedy without penalties or grammar: the draft is checked against the argmax on the card, and no logits come back.
     let greedy = smp.temp <= 0.0 && smp.think_temp.unwrap_or(0.0) <= 0.0 && smp.answer_temp.unwrap_or(0.0) <= 0.0
         && smp.presence == 0.0 && smp.frequency == 0.0 && smp.repeat == 1.0 && smp.dry_mult == 0.0 && smp.limit.is_none();
-    // An accepted draft: already in the caches, and `logits` are those after it.
-    let mut ahead: Option<u32> = None;
+    // Token `i` of the reply, in `part`, from the logits before it.
+    let choose = |smp: &mut Sampler, steer: &mut Steer, i: usize, part: Part, logits: &mut Vec<f32>| -> u32 {
+        if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(part == Part::Think, base); }
+        match steer.next(i, part, logits) {
+            Some(t) => { smp.note(t as usize); t }
+            None => smp.pick(logits).unwrap_or_else(|_| crate::ops::argmax(logits)) as u32,
+        }
+    };
+    // The next token where the last pass settled it, and whether it is in the caches (an accepted draft; `logits` are
+    // then those after it).
+    let mut ahead: Option<(u32, bool)> = None;
     for i in 0..n {
-        if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
         let (next, cached) = match ahead.take() {
-            Some(d) => { if greedy { smp.note(d as usize); } (d, true) }
-            None => match steer.next(i, parts.part, &mut logits) {
-                Some(t) => { smp.note(t as usize); (t, false) }
-                // A draft the card rejected leaves no logits row, only the kept row's argmax (`mtp_verify_top`).
-                None if logits.is_empty() => {
-                    let t = m.take_argmax().expect("nemochonk: no token after the last verify");
-                    smp.note(t as usize);
-                    (t, false)
-                }
-                None => { m.clear_argmax(); (smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32, false) }
-            },
+            Some(a) => a,
+            // A greedy draft the card checked leaves no logits row, only the kept row's argmax (`mtp_verify_top`).
+            None if logits.is_empty() => {
+                let t = steer.next(i, parts.part, &mut logits).unwrap_or_else(|| m.take_argmax().expect("nemochonk: no token after the last verify"));
+                smp.note(t as usize);
+                (t, false)
+            }
+            None => { m.clear_argmax(); (choose(smp, steer, i, parts.part, &mut logits), false) }
         };
         if eos.contains(&next) { return (out, true, None); }
         out.push(next);
@@ -285,7 +290,19 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
         steer.took(next, was, parts.part, smp);
         if cached { continue; }
         // Only when the draft has room to be emitted (the step after this one).
-        let drafted = if greedy && steer.quiescent(parts.part) { draft_step(m, next, i, n, &eos, &mut logits, &mut ahead) } else { Ok(false) };
+        let drafted = if greedy && steer.quiescent(parts.part) {
+            let mut d = None;
+            let ran = draft_step(m, next, i, n, &eos, &mut logits, &mut d);
+            if let Some(d) = d { smp.note(d as usize); ahead = Some((d, true)); }
+            ran
+        } else if i + 2 < n && m.mtp_ready() {
+            m.mtp_draft(next).and_then(|d| {
+                if eos.contains(&d) { return Ok(false); }
+                let (t, l) = m.mtp_verify_pick(next, d, |l| choose(smp, steer, i + 1, parts.part, l))?;
+                (ahead, logits) = (Some((t, t == d)), l);
+                Ok(true)
+            })
+        } else { Ok(false) };
         let ran = drafted.and_then(|d| { if !d && i + 1 < n { logits = m.step(next)?; } Ok(()) });
         if let Err(e) = ran { return (out, false, Some(e)); }
     }
@@ -578,20 +595,27 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
-            Part::Think => {
-                reasoning += s;
-                !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
-            }
-            // held back until the reply ends: the calls go out parsed
-            Part::Call => {
-                if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
-                !q.stream || crate::serve::held(c, &mut alive)
-            }
-            Part::Text => {
-                let t = hold.push(s);
-                (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
-            }
+        let d0 = m.drafts;
+        // The client hung up: a write failed.
+        let mut gone = false;
+        let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| {
+            let sent = match p {
+                Part::Think => {
+                    reasoning += s;
+                    !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
+                }
+                // held back until the reply ends: the calls go out parsed
+                Part::Call => {
+                    if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
+                    !q.stream || crate::serve::held(c, &mut alive)
+                }
+                Part::Text => {
+                    let t = hold.push(s);
+                    !q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }
+                }
+            };
+            gone |= !sent;
+            sent && !hold.stopped
         });
         if let Some(e) = full { crate::say!("request: the reply ends at {} tokens of context: {e:#}", m.toks.len()); }
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
@@ -599,7 +623,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut tail = String::new();
         if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
         tail += hold.rest();
-        let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
+        let done = if gone { "cut" } else if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
             calls.iter().enumerate().map(|(k, (f, a))| {
                 let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
@@ -607,7 +631,9 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 c
             }).collect()
         };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+        let n = |d: (u64, u64)| (d.0 as usize, d.1 as usize);
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done,
+            drafts: crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::Mtp, false), n(d0), n(m.drafts)) };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {

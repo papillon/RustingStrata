@@ -2246,19 +2246,21 @@ impl<'a> NemoModel<'a> {
         token
     }
 
-    /// `mtp_verify` on the card: the window `[next, d]` through `run_window_step`, both rows kept on a greedy match,
-    /// otherwise the recurrent states, the host caches and the draft state restored and `next` run alone.
-    fn verify_card(&mut self, next: u32, d: u32) -> Result<(bool, Vec<f32>)> {
+    /// The verify on the card: the window `[next, d]` through `run_window_step`. `keep` says whether the token after
+    /// `next` is `d`, from the greedy one (and the logits in `win.logits`): then both rows stay, otherwise the recurrent
+    /// states, the host caches and the draft state go back to those after `next`. Returns `keep`'s answer; the greedy
+    /// token after the kept row is in `last_argmax`.
+    fn verify_card(&mut self, next: u32, d: u32, keep: impl FnOnce(&Self, u32) -> bool) -> Result<bool> {
         let p = self.toks.len();
         self.window_ready(p + 2, 0)?;
         self.toks.extend_from_slice(&[next, d]);
         let amax = self.run_window_step(&[next, d], p);
         self.drafts.0 += 1;
-        if amax[0] == d {
+        if keep(self, amax[0]) {
             self.drafts.1 += 1;
             self.last_argmax = Some(amax[1]);
             self.mtp_after_cap_card();
-            return Ok((true, Vec::new()));
+            return Ok(true);
         }
         // Rejected: keep the window's first row (`next`: its state after that row was snapshotted, its K/V/indexer rows
         // are the first of the two) and drop the draft's row; no second pass of the trunk.
@@ -2279,7 +2281,7 @@ impl<'a> NemoModel<'a> {
         self.cap.truncate(1);
         self.last_argmax = Some(amax[0]);
         self.mtp_after_cap();
-        Ok((false, Vec::new()))
+        Ok(false)
     }
 
     /// The draft block's greedy guess at the token after `next` (the token the trunk takes next). Call `mtp_verify` (or
@@ -2300,9 +2302,6 @@ impl<'a> NemoModel<'a> {
         Ok(crate::ops::argmax(&logits) as u32)
     }
 
-    /// `next` and the drafted `d` through the trunk at once. Returns whether `d` is the greedy token after `next`, and
-    /// the logits after the token kept: `d` when it is (both rows stay in the caches), else `next` (`d` is rolled back
-    /// and `next` runs alone).
     /// The greedy token left on the card by the last verify window (`logits` empty), consumed by a greedy loop.
     pub fn take_argmax(&mut self) -> Option<u32> { self.last_argmax.take() }
     pub fn clear_argmax(&mut self) { self.last_argmax = None; }
@@ -2310,20 +2309,38 @@ impl<'a> NemoModel<'a> {
     /// The verify for a greedy loop: on the card, the kept row's token stays in `last_argmax` and no logits row comes
     /// back (the host path returns its logits).
     pub fn mtp_verify_top(&mut self, next: u32, d: u32) -> Result<(bool, Vec<f32>)> {
-        if self.card_ready() { return self.verify_card(next, d); }
+        if self.card_ready() { return Ok((self.verify_card(next, d, |_, top| top == d)?, Vec::new())); }
         self.mtp_verify(next, d)
     }
 
+    /// `next` and the drafted `d` through the trunk at once. Returns whether `d` is the greedy token after `next`, and
+    /// the logits after the token kept: `d` when it is (both rows stay in the caches), else `next` (`d` is rolled back
+    /// and `next` runs alone).
     pub fn mtp_verify(&mut self, next: u32, d: u32) -> Result<(bool, Vec<f32>)> {
         if self.card_ready() {
-            let (ok, l) = self.verify_card(next, d)?;
-            if l.is_empty() {
-                let row = self.win_logits_row(if ok { 1 } else { 0 });
-                self.clear_argmax();
-                return Ok((ok, row));
-            }
-            return Ok((ok, l));
+            let ok = self.verify_card(next, d, |_, top| top == d)?;
+            self.clear_argmax();
+            return Ok((ok, self.win_logits_row(ok as usize)));
         }
+        self.verify_host(next, d, |l| crate::ops::argmax(l) as u32 == d)
+    }
+
+    /// As `mtp_verify` for a sampled reply: `pick` takes the token after `next` from its logits, called once, as
+    /// without a draft, so the reply keeps its distribution whatever was drafted. Returns that token and, when it is `d`
+    /// (both rows stay in the caches), the logits after it; otherwise only `next` stays and there are no logits.
+    pub fn mtp_verify_pick(&mut self, next: u32, d: u32, pick: impl FnOnce(&mut Vec<f32>) -> u32) -> Result<(u32, Vec<f32>)> {
+        let mut t = d;
+        if self.card_ready() {
+            let ok = self.verify_card(next, d, |m, _| { t = pick(&mut m.win_logits_row(0)); t == d })?;
+            self.clear_argmax();
+            return Ok((t, if ok { self.win_logits_row(1) } else { Vec::new() }));
+        }
+        let (ok, l) = self.verify_host(next, d, |l| { t = pick(&mut l.to_vec()); t == d })?;
+        Ok((t, if ok { l } else { Vec::new() }))
+    }
+
+    /// The verify on the host; `keep` says from the logits after `next` whether the token after it is `d`.
+    fn verify_host(&mut self, next: u32, d: u32, keep: impl FnOnce(&[f32]) -> bool) -> Result<(bool, Vec<f32>)> {
         let ck = self.checkpoint();
         self.cap.clear();
         self.forward_inner(&[next, d], false)?;
@@ -2336,7 +2353,7 @@ impl<'a> NemoModel<'a> {
         if std::env::var_os("STRATA_NEMO_MTP_CHECK").is_some() {
             self.restore(&ck);
             let r0 = self.forward(&[next], true)?;
-            let ok = crate::ops::argmax(&r0) as u32 == d;
+            let ok = keep(&r0);
             let r1 = if ok { self.forward(&[d], true)? } else { vec![] };
             let cmp = |a: &[f32], b: &[f32], what: &str| {
                 let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
@@ -2356,7 +2373,7 @@ impl<'a> NemoModel<'a> {
             return Ok((true, r1));
         }
         self.drafts.0 += 1;
-        if crate::ops::argmax(&l0) as u32 == d {
+        if keep(&l0) {
             self.drafts.1 += 1;
             self.mtp.as_mut().unwrap().hs.extend(hn);
             self.mtp_feed();
