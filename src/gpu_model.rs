@@ -1853,10 +1853,11 @@ impl<'a> GpuModel<'a> {
             Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
-        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
-        // at its first `save_state`).
+        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them, a single slot's too:
+        // allocated at its first `save_state`, once the expert slots had taken free VRAM down to the margin, its 60 MB
+        // (Qwen4-35B-A3B, 30 DeltaNet layers) left a 16K prompt's int8 activations no room (out of memory).
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
-        if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
+        for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, ns > 1)?; }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
         // A model with DeltaNet layers or experts takes the layers of the prefill (`prefill_chunk` in rows mode), also
@@ -1920,35 +1921,35 @@ impl<'a> GpuModel<'a> {
         let cache = if let Some(c) = arena_cache {
             Some(c)
         } else if c.is_moe() {
+            // Free VRAM minus margin, less the buffers that follow the slots and have no budget: without their room the
+            // slots end at the margin and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense
+            // weights stopped leaving rounding slack). `after_pools` counts the ones that are known; the backend also
+            // grows some scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes
+            // from the chunk and the widest GEMM input), and the floor refuses it when the slots took free minus margin
+            // to the byte. On Windows WDDM, without `--vram-margin` the floor is off and the slots could pack VRAM to 0 MiB
+            // free, so the first runtime scratch allocation fails: there `lazy_scratch` plus a slack is reserved (64 MiB,
+            // `STRATA_WDDM_SLACK_MB` overrides it and turns the reserve on elsewhere too).
+            let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
+            let slack = std::env::var("STRATA_WDDM_SLACK_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
+            let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
+            let natural = free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m));
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
-            // split test relies on); otherwise use free VRAM minus margin.
+            // split test relies on), at most the natural one: past it the pools fit only by `alloc_pools`' retry, which
+            // ends them at the margin with no room for the buffers above (RX 9070 XT, 7400 MB asked for 7134 natural:
+            // the retry's pools partly in GTT, decode 90 tok/s for 133).
             let budget = match std::env::var("STRATA_EXPERT_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
             {
                 Some(mb) => {
-                    crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
-                    mb << 20
+                    let cap = if mb << 20 > natural { format!(", capped at the {} MB that leave the margin", natural >> 20) } else { String::new() };
+                    crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB{cap})", free1 >> 20);
+                    (mb << 20).min(natural)
                 }
-                // The buffers that follow the slots have no budget: without their room the slots end at the margin
-                // and the check below refuses by a few MB (Qwen3.6 on HIP at 512 MB, once the dense weights stopped
-                // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
-                // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
-                // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
-                // On Windows WDDM, `--vram-margin` triggers strict `VK_EXT_memory_budget` floor checks against
-                // reclaimable `dwm.exe` memory, while omitting it leaves `floor_on = false` so `ExpertCache` can pack
-                // VRAM to 0 MiB free and OOM on the first runtime scratch allocation (or spill weights to PCIe RAM).
-                // Reserve `lazy_scratch + slack` on Windows (default 64 MiB; override via `STRATA_WDDM_SLACK_MB`),
-                // leaving Linux/macOS behavior unchanged when `STRATA_WDDM_SLACK_MB` is unset.
-                None => {
-                    let wddm_reserve = cfg!(target_os = "windows") || std::env::var_os("STRATA_WDDM_SLACK_MB").is_some();
-                    let slack = std::env::var("STRATA_WDDM_SLACK_MB")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(if cfg!(target_os = "windows") { 64 } else { 0 }) << 20;
-                    let lazy = if floor_on || wddm_reserve { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 };
-                    free1.saturating_sub(vram_margin + lazy + slack).saturating_sub(after_pools(&*gpu, m))
-                }
+                None => natural,
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
