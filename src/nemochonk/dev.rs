@@ -304,6 +304,23 @@ impl NemoDev {
         Some(())
     }
 
+    /// `ffn_moe_tail_card` when the routed sum in `sums` already holds the CPU experts' rows (`nemo_moe_combine`):
+    /// normalize it, project up, add the shared expert's row and write the streams.
+    pub fn ffn_moe_tail_card_pre(&self, d: &Dev, il: usize, lat_up: &Mat, eps: f32) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        let p = &d.parts[0];
+        let nl = lat_up.cols;
+        if !resident(d, &[lat_up]) || self.sums.len() < 4 * nl || self.shared.len() < 4 * self.n { return None; }
+        let (owned, ts) = d.tensors(p, &[&[*lat_up][..]])?;
+        let b = &*p.be;
+        b.rms_norm(Self::a(&self.sums), nl, Self::a(f.rnorm.as_ref()?), Self::a(&self.latent), nl, nl, 1, eps).ok()?;
+        b.gemv(&ts[0], Self::a(&self.latent), Self::a(&self.upd)).ok()?;
+        b.add(Self::a(&self.upd), Self::a(&self.shared), self.n).ok()?;
+        b.nemo_write(Self::a(&self.xs), f.hc.mix(), f.hc.write(), Self::a(&self.upd), self.n).ok()?;
+        drop(owned);
+        Some(())
+    }
+
     /// Whether layer `il` has its FFN buffers on the device (a norm and, on MoE layers, the routed norm).
     pub fn has_ffn(&self, il: usize) -> bool { self.layers.get(il).and_then(|l| l.ffn.as_ref()).is_some_and(|f| f.rnorm.is_some()) }
 
