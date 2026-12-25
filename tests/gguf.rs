@@ -47,6 +47,29 @@ fn parses_synthetic_file() {
 }
 
 #[test]
+fn rejects_blocked_tensor_row_not_multiple() {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    w_str(&mut b, "t");
+    b.extend(2u32.to_le_bytes());
+    b.extend(48u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(141u32.to_le_bytes()); // MXFP8: blocks of 32
+    b.extend(0u64.to_le_bytes());
+    while b.len() % 32 != 0 { b.push(0); }
+    b.extend([0u8; 99]);
+    let p = std::env::temp_dir().join(format!("strata-{}-blocked.gguf", std::process::id()));
+    std::fs::write(&p, &b).unwrap();
+    let e = Gguf::open(&p).err().unwrap();
+    std::fs::remove_file(&p).ok();
+    let msg = format!("{e}");
+    assert!(msg.contains("48 values per row") && msg.contains("32 block of MXFP8"), "{msg}");
+}
+
+#[test]
 fn real_file_config() {
     let Some(p) = common::model_path().filter(|p| common::is_default_model(p)) else { return };
     let g = Gguf::open(&p).unwrap();
