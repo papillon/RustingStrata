@@ -7,8 +7,8 @@ On an RX 9070 XT 16 GB, Ryzen 9 5950X, 64 GB DDR4, Linux with RADV, using the fi
 | | |
 |---|---|
 | Reading an 8K prompt | 3500 tok/s |
-| Reading a 64K prompt | 3650 tok/s |
-| Answering, short chat with MTP | about 80 tok/s |
+| Reading a 64K prompt | 3600 tok/s |
+| Answering after a 64K prompt, with MTP | 88 tok/s |
 
 ## Run it
 
