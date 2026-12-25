@@ -4,11 +4,11 @@
 
 ## Problem
 
-The card tells the CPU which experts to compute. Those requests were stored in VRAM, and the CPU had to read them over PCIe.
+The GPU tells the CPU which experts to compute. Those requests were stored in VRAM, and the CPU had to read them over PCIe.
 
 ## Measured
 
-The CPU reads mapped VRAM at 0.65 GB/s. Using more threads made it slower. With the requests in RAM, answers got 1 to 2.5% faster.
+The CPU reads mapped VRAM at 0.65 GB/s. Using more threads made it slower. With the requests in RAM, decode got 1 to 2.5% faster.
 
 ## Result
 

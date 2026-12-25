@@ -4,7 +4,7 @@
 
 ## Problem
 
-Qwen4 picks the keys each token reads. The Vulkan code still walked every key up to the current position and masked the rest afterwards, so every token of context made the prompt slower.
+Qwen4 picks the keys each token reads. The Vulkan code still walked every key up to the current position and masked the rest afterwards, so prefill got slower with every token of context.
 
 ## Measured
 
@@ -15,8 +15,8 @@ Qwen4 picks the keys each token reads. The Vulkan code still walked every key up
 | 120K | 1218 | 1841 |
 | 245K | 562 | 1629 |
 
-`serve` on version 1.8.6, KV cache in RAM, f16.
+245K: `serve` on version 1.8.6, KV cache in RAM. The other rows are from an earlier build. On a later version 245K went from 976 to 1734 tok/s.
 
 ## Result
 
-Long prompts stay fast. The output is not bit-identical, the difference in perplexity is below 0.2%. In RustingStrata since 1.8.9, off by default: `STRATA_VK_QSA_GATHER=8192` turns it on.
+Prefill stays fast. The output is not bit-identical: perplexity differs by less than 0.2%, and the top token is the same in about 96% of the positions. RustingStrata's HIP backend already did this, we brought it to Vulkan. In RustingStrata since 1.8.9, off by default: `STRATA_VK_QSA_GATHER=8192` turns it on.
