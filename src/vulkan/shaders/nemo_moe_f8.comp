@@ -1,0 +1,52 @@
+#version 460
+// NemoChonk's routed experts of one decode token on E4M3 activations (`quant_f8` rows and scales), each expert's
+// weight matrix at its address in `tab` (MXFP4, `rows` x `cols`, rowbytes cols / 32 * 17): workgroup y = expert slot j,
+// warp w of workgroup x = row x * 8 + w, lane l = column l of every 32-value block. `per_slot` 1: slot j reads x row j
+// and its scale at s[j], else row 0. act 1: clamped squared ReLU (`lim`) as halves into `y` (rows of `rows`), else
+// floats. The block scale is folded in once per block (`deq.glsl` T 39's E8M0 reading, codes doubled in `fp4`); x carries
+// two E4M3 parts (hi then lo, one row 2 * cols bytes) and its scale at the end.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(push_constant) uniform P { U64 tab; U64 x; F32 s; U64 y; uint rows; uint cols; uint per_slot; uint act; float lim; } p;
+
+// E4M3 byte to f32 (same as deq.glsl's f8_e4m3_to_f32: 0x7f and 0 are zero).
+float e4m3(uint x) {
+    uint ax = x & 0x7Fu, exp = ax >> 3u, man = ax & 7u;
+    float mag = exp == 0u ? float(man) * (1.0 / 512.0) : uintBitsToFloat(((exp + 120u) << 23u) | (man << 20u));
+    return ax == 0u || ax == 0x7Fu ? 0.0 : ((x & 0x80u) != 0u ? -mag : mag);
+}
+// E2M1 code value times 2 (deq.glsl's fp4_lut).
+float fp4(uint nib) {
+    uint64_t t = nib < 8u ? 0x0C08060403020100ul : 0xF4F8FAFCFDFEFF00ul;
+    return float(int(uint(t >> (8u * (nib & 7u))) << 24) >> 24);
+}
+void main() {
+    uint j = gl_WorkGroupID.y, lane = LANE, row = gl_WorkGroupID.x * 8u + WARP;
+    if (row >= p.rows) return;
+    uint xr = p.per_slot != 0u ? j : 0u;
+    uint64_t xb = uint64_t(p.x) + uint64_t(xr) * 2u * p.cols;
+    U8 w8 = U8(p.tab.v[j]);
+    uint wo = row * (p.cols / 32u * 17u), nb = p.cols / 32u;
+    float acc = 0.0;
+    for (uint b = 0; b < nb; b++) {
+        uint o = wo + b * 17u, c = b * 32u + lane;
+        uint e = w8.v[o];
+        float d = e < 2u ? uintBitsToFloat(0x00200000u << e) : uintBitsToFloat((e - 1u) << 23u);
+        uint code = (w8.v[o + 1u + (lane & 15u)] >> ((lane < 16u) ? 0u : 4u)) & 15u;
+        float xv = e4m3(U8(xb + c).v[0]) + e4m3(U8(xb + p.cols + c).v[0]);
+        acc = fma(fp4(code) * d, xv, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane != 0u) return;
+    float v = acc * p.s.v[xr];
+    uint64_t yi = uint64_t(j) * p.rows + row;
+    if (p.act != 0u) {
+        if (p.lim > 0.0) v = p.lim * tanh(v / p.lim);
+        v = max(v, 0.0);
+        v = v * v;
+        U16(uint64_t(p.y) + 2u * yi).v[0] = uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xFFFFu);
+    } else {
+        F32(uint64_t(p.y) + 4u * yi).v[0] = v;
+    }
+}
