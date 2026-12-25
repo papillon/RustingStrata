@@ -1,6 +1,6 @@
 //! NemoChonk's decode token with the experts chosen on the card (`STRATA_NEMO_DEVROUTE`), after Basalt's decode path
-//! (`src/models/mistral5`: `moe_route`/`decode_send`, `moe_ring.cu`, `experts.cpp`, `session_forward.cpp`) and our
-//! Qwen4 mailbox (`qwen4-kv-cache-results` 665e5001, 94fb26bf, 75dd5b5c): the router (`ink_route`) and the latent run
+//! (`src/models/mistral5`: `moe_route`/`decode_send`, `moe_ring.cu`, `experts.cpp`, `session_forward.cpp`) and the
+//! mailbox Qwen4 uses for its CPU experts: the router (`ink_route`) and the latent run
 //! on the card, a lookup shader fills the picks' slots and weights from the layer's expert table and raises the CPU
 //! worker's mailbox on a miss, the card's experts run as one GEMV a side over the table, and the combine waits for
 //! the worker's sum only when a pick missed. Missed experts are admitted to the cache between tokens with the policy

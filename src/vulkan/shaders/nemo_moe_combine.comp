@@ -5,8 +5,8 @@
 // the k picks' weighted rows `wh[j] * ye[j * nl + i]` plus, when any pick runs on the CPU (`slots[j] < 0`), the
 // worker's weighted sum from the mailbox (`mb[y_off ..]`). The combine waits for the worker's DONE only when a pick
 // missed. Only invocation 0 polls (uncached host reads over PCIe slow the GEMVs and the worker beside it); after the
-// barrier every wave that reads the CPU result takes the device-scope Acquire|MakeVisible load once itself (Qwen4
-// 75dd5b5c; AMD proprietary drivers read stale BAR words past wave 0 after only a workgroup barrier). When the worker
+// barrier every wave that reads the CPU result takes the device-scope Acquire|MakeVisible load once itself (as
+// in moe_combine.comp: AMD proprietary drivers read stale BAR words past wave 0 after only a workgroup barrier). When the worker
 // thread died (`abort` word set) or has not answered after SPINS polls, err[0] is raised so the host sees it, and the
 // combines queued behind give up within 256 polls: a submission that outlasts the driver's job timeout
 // resets the card, also when the process was killed and no answer can come. Each combine has polls of its own, unlike

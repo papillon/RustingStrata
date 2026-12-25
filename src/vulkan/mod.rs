@@ -232,7 +232,7 @@ const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
 /// The CPU expert mailbox with VK_AMD_device_coherent_memory: host memory (cached for the host if possible) that the
 /// GPU does not cache, so its polls of the worker's DONE word still see the host's write. The worker reads each
-/// request's routing and activation from its own cache instead of through the BAR (our qwen4 branch, 94fb26bf); the
+/// request's routing and activation from its own cache instead of through the BAR; the
 /// GPU's writes of them are posted PCIe writes, its DONE polls and result reads PCIe reads.
 const MAILBOX_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xce), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(0xc7)];
