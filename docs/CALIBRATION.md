@@ -63,8 +63,9 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
 ```
 
 - The baseline uses the default chunk, short-prompt threshold 32, the physical core count and no drafts.
-- That chunk is 4096 for the main engine, 256 for Gemma 4, 512 for GLM, 1024 for Hy4 and Kolibri, 256 for NemoChonk Nano. For Inkling 2
-  `calibrate` starts from 256.
+- That chunk is 4096 for the main engine, 256 for Gemma 4, 512 for GLM, 1024 for Hy4 and Kolibri, 8192 for NemoChonk Nano, cut
+  to `--ctx` where it is larger (a prompt that fits then runs in one chunk either way). For Inkling 2 `calibrate` starts
+  from 256.
 - Another chunk is searched only when it splits some `--pp` prompt differently from the default chunk: below the default, the longest `--pp` must reach the default; above it, the longest must be longer. Values dropped for this, for `--ctx` or for the Inkling 2 cap are printed with the reason, and so is the default chunk when it is added.
 - A candidate wins when it is more than 2% better than the baseline. If none is, the file holds the baseline's
   settings with score 1.02.
@@ -129,4 +130,4 @@ wins over the file.
 | `STRATA_G4_CHUNK` | Gemma 4 |
 | `STRATA_GLM_CHUNK` | GLM |
 | `STRATA_DS_CHUNK` | Hy4, Kolibri, Inkling 2 |
-| `STRATA_NEMO_CHUNK` | NemoChonk Nano |
+| `STRATA_NEMO_CHUNK` | NemoChonk Nano (not in its fast mode on Vulkan, where the chunk follows the free VRAM) |

@@ -678,6 +678,11 @@ pub(crate) mod dev {
         }
         // The formula's shape: fixed + per_chunk_token * chunk + per_ctx_token * ctx.
         assert_eq!(super::reserve_for("", 0, 0), 0);
+        // NemoChonk's buffers are Vulkan's alone (`reserve_vulkan_for`): nothing for CUDA and HIP.
+        assert_eq!(super::reserve_for(crate::nemochonk::ARCH, 65536, 4096), 0);
+        assert_eq!(super::card_prompt_reserve(1 << 18, 1024), 1280 * mib + (272 << 10) * 1024 + (13 << 10) * (1 << 18));
+        assert_eq!(super::card_prompt_reserve(65536, 16384), 1280 * mib + (272 << 10) * 16384 + (13 << 10) * 65536);
+        assert_eq!(super::reserve_vulkan_for("gemma4", 1 << 18, false), 0);
     }
     /// The public setter `Engine::own_reserve` calls reaches the same value `open` reads into `capped_budget`, and
     /// a run that never sets one keeps 0.
@@ -1311,6 +1316,32 @@ pub(crate) mod dev {
         out
     }
     #[test]
+    fn the_reserve_of_a_prompt_chunk_gives_way_to_plain_weights_and_stays_without_a_loan() {
+        let mib = 1usize << 20;
+        // 8 GiB free, 7 GiB asked for, 3 GiB of them reserved.
+        let dev = || {
+            let mut d = Dev { free0: 8 << 30, cache_limit: 7 << 30, ..Default::default() };
+            d.parts.push(test_part(crate::expert_cache::tests::vulkan_stub(0, |_, _| Ok(())), 4 << 30));
+            d
+        };
+        let mut d = dev();
+        // Plain weights that fit take nothing of the reserve; larger ones what they lack, at most `give`, never past the cap.
+        for (weights, give, budget) in [(3 << 30, 2 << 30, 4096), (4300 * mib, 2 << 30, 4300), (9 << 30, 1 << 30, 5120), (9 << 30, 6 << 30, 7168)] {
+            let mut d = dev();
+            d.reserve_give(weights, give);
+            assert_eq!(d.parts[0].budget / mib, budget);
+        }
+        // More to reserve comes off the budget, down to what is up already.
+        d.reserve_take(mib);
+        assert_eq!(d.parts[0].budget, (4 << 30) - mib);
+        d.parts[0].bytes = 3 << 30;
+        d.reserve_take(2 << 30);
+        assert_eq!(d.parts[0].budget, 3 << 30);
+        // A chunk's buffers against what is left of the card beside what stays free (`room_kept`).
+        let room = d.room_left();
+        assert!(d.chunk_fits(room - 4096, 512, 2048) && !d.chunk_fits(room - 4096, 512, 2049));
+    }
+    #[test]
     fn the_arena_fills_the_card_gives_way_to_rows_and_grows_back() {
         // A card with room for 40 experts of 16 MiB beside a decode step's buffers and what stays free.
         let (unit, n) = (16usize << 20, 40usize);
@@ -1926,6 +1957,28 @@ pub(crate) mod dev {
                 (true, true) => room.min(self.cache_limit.saturating_sub(p.bytes)),
                 (false, _) => room.saturating_sub(5 << 29).min(p.budget.saturating_sub(p.bytes)),
             }
+        }
+        /// Before the first weight is up, on a single card: raise the weight budget to `weights` bytes by at most `give` of
+        /// the reserve, for plain weights that do not fit beside the whole of it.
+        pub fn reserve_give(&mut self, weights: usize, give: usize) {
+            let (limit, one) = (self.cache_limit, self.parts.len() == 1);
+            let Some(p) = self.parts.first_mut().filter(|p| one && p.budget < weights) else { return };
+            p.budget = weights.min(p.budget + give).min(limit).max(p.budget);
+        }
+        /// Before the first expert is up, on a single card: keep `bytes` more free of weights for a prompt's buffers.
+        pub fn reserve_take(&mut self, bytes: usize) {
+            if let [p] = &mut self.parts[..] { p.budget = p.budget.saturating_sub(bytes).max(p.bytes); }
+        }
+        /// Whether the card has room for a prompt chunk's buffers: `rows` bytes, and its scratch (`prepare_nemo_chunk`
+        /// of `floats` f32 and `scr` bytes) beyond what of it is there.
+        pub fn chunk_fits(&self, rows: usize, floats: usize, scr: usize) -> bool {
+            let Some(p) = self.parts.first() else { return false };
+            let grows = |need: usize, held: usize| if held < need { (need, held) } else { (0, 0) };
+            let (a, a0) = grows(4 * floats, self.nemo_scratch.lock().unwrap().as_ref().map_or(0, |b| b.len()));
+            let (b, b0) = grows(scr, p.scr.lock().unwrap().len());
+            // Held buffers are freed before their larger ones come: only the rest has to be free.
+            let need = (rows + a + b).saturating_sub(a0 + b0);
+            need <= self.room_for(need)
         }
         /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
         /// needs for `keys` keys and, for `experts` = (up matrix, down matrix, experts, picks a token), what the routed
@@ -4349,6 +4402,25 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
 }
 /// `dev::set_reserve_vulkan`: the reserve only a Vulkan device keeps, on top of `dev_set_reserve`'s.
 pub fn dev_set_reserve_vulkan(bytes: usize) { dev::set_reserve_vulkan(bytes) }
+/// The reserve of the buffers only the Vulkan backend allocates, from the context (`--ctx`; without it the caller caps
+/// the trained one at 65536) and the prompt chunk: NemoChonk's prompt path keeps its K/V and indexer rows and its chunk
+/// scratch on the card there; CUDA and HIP have neither. 0 for the others. `lends`: prompts can borrow the expert cache
+/// (`--arena`), which leaves less to reserve (`nemochonk::forward::reserved_chunk`).
+pub fn reserve_vulkan_for(arch: &str, ctx: usize, lends: bool) -> usize {
+    if arch != crate::nemochonk::ARCH || !crate::nemochonk::forward::fast() { return 0; }
+    card_prompt_reserve(ctx, crate::nemochonk::forward::reserved_chunk(lends, ctx))
+}
+/// The reserve of one token of a NemoChonk prompt chunk on the card (`card_prompt_reserve`).
+pub(crate) const CHUNK_TOKEN: usize = 272 << 10;
+/// Measured on an RX 9070 XT (RADV's count of the process's VRAM less the weight budget) at chunks of 4096 and 8192 and
+/// 16K and 64K tokens, before the attention's rows shared the recurrent layers' scratch: a chunk token took 268 KiB, 144
+/// KiB of them in that scratch (`nemo_gdp_chunk_dev`), 113 KiB in the chunk's rows (`ChunkDev`) and the rest in the
+/// indexer attention's scratch; a context token 12.8 KiB of f16 K/V and f32 indexer rows in the 8 attention layers; fixed
+/// are about 600 MiB (the experts' three 64 MB staging slots, the indexer scores' 128 MB block, the decode path's caches)
+/// and the 650 MiB of the heap the kernel driver did not hand out (the most resident was 15.65 of 16.3 GB).
+fn card_prompt_reserve(ctx: usize, chunk: usize) -> usize {
+    1280 * (1 << 20) + CHUNK_TOKEN * chunk + 13 * (1 << 10) * ctx
+}
 /// The blocks of `nemo_scratch` a NemoChonk recurrent layer on the card (`Dev::nemo_gdp_chunk_dev`) takes, floats a
 /// token each: q, k and v, the conv output, alpha, beta, gate, the read, the scan's records.
 fn nemo_gdp_sizes(h: usize, dk: usize, dv: usize, r: usize) -> [usize; 7] {
@@ -4357,6 +4429,9 @@ fn nemo_gdp_sizes(h: usize, dk: usize, dv: usize, r: usize) -> [usize; 7] {
 }
 /// The floats a token of a prompt chunk takes in the recurrent layers' scratch (`nemo_gdp_sizes`).
 pub fn nemo_gdp_floats(h: usize, dk: usize, dv: usize, r: usize) -> usize { nemo_gdp_sizes(h, dk, dv, r).iter().sum() }
+/// For tests: the margin at which the first GPU has no room left (`Dev::room_left`), set while the margin is 0.
+#[doc(hidden)]
+pub fn dev_full_margin() -> usize { dev::get().map_or(0, |d| { let d = d.lock().unwrap(); let all = d.room_left() + d.room_kept(); d.parts[0].be.free_now().map_or(all, |f| all.min(f)) }) }
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
     dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })
