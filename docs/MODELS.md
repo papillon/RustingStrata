@@ -357,6 +357,11 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   recently used experts, and the others are copied in two layers ahead. When decode resumes, the cache takes its slots
   back. `RADV_EXPERIMENTAL=transfer_queue` lets those copies run beside the compute. This needs a driver with sparse
   buffers; without them, or without `--arena`, experts stream through the three slots.
+- A short chunk needs only some of those experts. There the cache stays as it is, each layer copies the experts its router
+  picked, and meanwhile the CPU runs those that few tokens use. Which of the two ways is faster is estimated from the
+  chunks before: the share of experts they used, the copy rate and the times taken; `--verbose` prints a line a chunk.
+  The CPU's part follows measured times, so a short prompt read twice can round differently and flip near ties; with
+  `--fixed-experts` all of these experts run on the card.
 - `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
   new, also when the client leaves the thinking out of the history.
 - A prompt is read in chunks of 8192 tokens. Where the card has no room for one, the chunk is halved for that prompt,

@@ -1382,6 +1382,25 @@ pub(crate) mod dev {
         d.tier_grow();
         assert_eq!((bound(), d.room_left()), (n * unit, DECODE_ROOM));
         assert!(d.expert_fits(0, unit));
+        // A prompt chunk's buffers: none leaves for them where the placement is settled, else four experts do, once.
+        let need = 300 << 20;
+        assert!(!d.chunk_ensure(need, true));
+        assert_eq!((d.exs.len(), bound()), (n - 16, n * unit));
+        assert!(d.chunk_ensure(need, false));
+        assert_eq!(d.exs.len(), n - 20);
+        let held = big_alloc(&*d.parts[0].be, need).unwrap();
+        d.tier_grow();
+        assert_eq!(bound(), (n - 20) * unit, "the buffers stay, and the arena does not take their room");
+        assert!([0, 4 << 20].iter().all(|&n| d.chunk_ensure(n, false)));
+        assert_eq!(d.exs.len(), n - 20);
+        // With them gone the arena grows back, and not while a prompt borrows.
+        drop(held);
+        d.lending = true;
+        d.tier_grow();
+        assert_eq!(bound(), (n - 20) * unit);
+        d.lending = false;
+        d.tier_grow();
+        assert_eq!(bound(), n * unit);
         drop(d);
         tier_set(None);
     }
@@ -1969,16 +1988,28 @@ pub(crate) mod dev {
         pub fn reserve_take(&mut self, bytes: usize) {
             if let [p] = &mut self.parts[..] { p.budget = p.budget.saturating_sub(bytes).max(p.bytes); }
         }
-        /// Whether the card has room for a prompt chunk's buffers: `rows` bytes, and its scratch (`prepare_nemo_chunk`
-        /// of `floats` f32 and `scr` bytes) beyond what of it is there.
+        /// Whether the card has room for a prompt chunk's buffers (`chunk_need`).
         pub fn chunk_fits(&self, rows: usize, floats: usize, scr: usize) -> bool {
-            let Some(p) = self.parts.first() else { return false };
+            let need = self.chunk_need(rows, floats, scr);
+            !self.parts.is_empty() && need <= self.room_for(need)
+        }
+        /// The bytes a prompt chunk's buffers take on: `rows`, and its scratch (`prepare_nemo_chunk` of `floats` f32 and
+        /// `scr` bytes) beyond what of it is there.
+        pub fn chunk_need(&self, rows: usize, floats: usize, scr: usize) -> usize {
+            let Some(p) = self.parts.first() else { return 0 };
             let grows = |need: usize, held: usize| if held < need { (need, held) } else { (0, 0) };
             let (a, a0) = grows(4 * floats, self.nemo_scratch.lock().unwrap().as_ref().map_or(0, |b| b.len()));
             let (b, b0) = grows(scr, p.scr.lock().unwrap().len());
             // Held buffers are freed before their larger ones come: only the rest has to be free.
-            let need = (rows + a + b).saturating_sub(a0 + b0);
-            need <= self.room_for(need)
+            (rows + a + b).saturating_sub(a0 + b0)
+        }
+        /// Room in the full expert cache's card for `need` bytes of a prompt chunk's buffers (`chunk_need`) beside a decode
+        /// step's, as `rows_ensure` makes it for rows; none is asked for where the buffers are there. With `keep` no expert
+        /// leaves for it, only free portions of the arena.
+        pub fn chunk_ensure(&mut self, need: usize, keep: bool) -> bool {
+            let all = need + DECODE_ROOM;
+            if tier().is_none() || keep && self.room_left() + self.tier_free() < all + self.tier_portion() { return need <= self.room_for(need); }
+            need == 0 || self.make_room(all, &[], all).is_ok()
         }
         /// The bytes of the part's scratch a NemoChonk prompt chunk of `nt` tokens takes: the more of what the indexer
         /// needs for `keys` keys and, for `experts` = (up matrix, down matrix, experts, picks a token), what the routed
@@ -2005,6 +2036,14 @@ pub(crate) mod dev {
             drop(sc);
             sections(p, &[scr])?;
             Some(att)
+        }
+        /// The bytes `relu2_core` has yet to allocate for the slots of streamed experts.
+        pub fn stream_slots_missing(&self) -> usize { self.parts.first().map_or(0, |p| if p.slots.lock().unwrap().len() < 3 * SLOT { 3 * SLOT } else { 0 }) }
+        /// Free those slots, after the work that reads them.
+        pub fn free_stream_slots(&self) {
+            let Some(p) = self.parts.first() else { return };
+            let mut b = p.slots.lock().unwrap();
+            if b.len() > 0 && p.be.sync().is_ok() { *b = Buf::new(0, 0, ()); }
         }
         /// Free a prompt's scratch (`prepare_nemo_chunk`) before the expert cache takes its room back.
         pub fn finish_nemo_chunk(&self) {
