@@ -2087,8 +2087,9 @@ impl<'a> GpuModel<'a> {
                 ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
-        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
-        // at its first `save_state`).
+        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them, a single slot's too under `--vram-margin`:
+        // allocated at its first `save_state`, once the expert slots had taken free VRAM down to the margin, its 60 MB
+        // (Qwen4-35B-A3B, 30 DeltaNet layers) left a 16K prompt's int8 activations no room (out of memory).
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
         if ns > 1 {
             for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; }

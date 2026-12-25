@@ -247,6 +247,17 @@ fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: 
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
     let seg_target = indirect_segment_bytes();
     loop {
+        // The whole attempt against free VRAM first, so a size that cannot clear the margin is never allocated: on
+        // RADV the pools of an attempt that the floor stopped halfway still held their VRAM when the retry allocated,
+        // and the retry's pools went partly to GTT, where they stayed (1.2 GB on an RX 9070 XT, decode 90 tok/s for
+        // 133; waiting for the device before the drop did not change it).
+        let need: usize = specs.iter().map(|&(slot_bytes, k)| pool_slots(frac, k, min) * slot_bytes).sum();
+        if let Some((free, _)) = gpu.mem_info().ok().filter(|&(free, _)| crate::backend::margin_floor() && margin > 0 && need + margin > free && frac > 0.01) {
+            frac = retry_frac(frac, Some(free), margin, total);
+            crate::say!("expert slots: {} MB with {} MB of VRAM free would cut into the {} MB --vram-margin; trying {:.0} MB",
+                need >> 20, free >> 20, margin >> 20, frac * total as f64 / 1048576.0);
+            continue;
+        }
         let r = specs.iter().map(|&(slot_bytes, k)| {
             let slots = pool_slots(frac, k, min);
             if addressing == ExpertAddressing::Indirect && slots > 0 {
