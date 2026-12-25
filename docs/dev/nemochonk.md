@@ -89,6 +89,7 @@ Fast mode rounds differently from the default path and can flip near ties.
   scales. `STRATA_NEMO_FP8=2` also rounds the projections of the recurrent layers and the output head, for which it gives
   none: an approximation. The load prints the bytes saved. On 3 x 4096 wikitext tokens perplexity against BF16 stayed within
   0.005 (7.758); the top token agreed in 97.6 % (`1`) and 96.1 % (`2`) of the positions, 99.0 % without rounding.
+- To compare a converted MXFP8 file with its MXFP4/BF16 source, run `perplexity --model FILE --file CORPUS --ctx-len 512 --kld-base OUTPUT` for each file with the same backend, `STRATA_NEMO_NOADMIT=1` and budgets chosen to give the same reported expert-slot count; then `python3 tools/kld_compare.py SOURCE.bin MXFP8.bin`. This reports full-vocabulary KLD, top-token agreement and approximate perplexities from the dumps; use each run's direct PPL for the quality comparison.
 
 ## GPU execution
 

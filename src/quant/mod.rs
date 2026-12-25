@@ -25,7 +25,8 @@ impl GgmlType {
         Some(match id {
             0 => F32, 1 => F16, 30 => BF16, 43 => F8E4M3, 41 => Q1_0, 42 => Q2_0, 142 => PQ2_0, 34 => TQ1_0, 35 => TQ2_0, 143 => PTQ1_0, 144 => TQ2T, 145 => TQK6, 146 => TQK7, 2 => Q4_0, 3 => Q4_1, 6 => Q5_0, 7 => Q5_1, 8 => Q8_0, 9 => Q8_1, 10 => Q2K, 11 => Q3K, 12 => Q4K, 13 => Q5K, 14 => Q6K, 15 => Q8K,
             16 => IQ2XXS, 17 => IQ2XS, 19 => IQ1S, 29 => IQ1M, 18 => IQ3XXS, 21 => IQ3S, 22 => IQ2S, 23 => IQ4XS, 20 => IQ4NL, 39 => MXFP4, 40 => NVFP4,
-            // Never in a file: the load-time repack of FP8-grid BF16 weights (`bf16_to_mxfp8_exact`) makes it.
+            // RustingStrata extension in GGUF files and at load: 33 bytes a block of 32 values (one E8M0 scale byte,
+            // then 32 E4M3 codes). Not ggml type 46 (Basalt's 132-byte blocks of 128 values).
             141 => MXFP8,
             _ => return None,
         })
@@ -727,7 +728,8 @@ pub(crate) fn unpack_mxfp4(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32))
 #[inline]
 pub fn e8m0_to_f32(e: u8) -> f32 { f32::from_bits(if e == 0 { 0x0040_0000 } else { (e as u32) << 23 }) }
 
-/// MXFP8 (OCP MX, E4M3 elements; never in a file): 32 values as an E8M0 scale byte, then 32 E4M3 bytes.
+/// MXFP8 (OCP MX, E4M3 elements; ggml type 141, a RustingStrata extension): 32 values as an E8M0 scale byte,
+/// then 32 E4M3 bytes. Read from converted GGUF files (tools/convert_nemochonk_mxfp8.py) and made at load from BF16.
 fn mxfp8(b: &[u8], y: &mut [f32]) {
     let d = e8m0_to_f32(b[0]);
     for (v, &q) in y.iter_mut().zip(&b[1..33]) { *v = mxfp8_value(q, d); }
