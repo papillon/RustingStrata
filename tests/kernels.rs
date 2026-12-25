@@ -1791,6 +1791,46 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     data
 }
 
+/// A dense prompt GEMM of a BF16 or MXFP8 matrix over at least 256 positions (on Vulkan with cooperative matrices
+/// `gemm_h`, tiles of 256 positions x 128 rows) gives the same bits as the same positions in calls of at most 128
+/// (gemm_f and gemm_fs): partial tiles of positions and rows, 255 to 257 positions, K steps of 64 that are not a
+/// multiple of 128, strides past the row, MXFP8 blocks at every offset in a word with E8M0 scale 0, E4M3 -0 and the
+/// NaN codes; NemoChonk's ssm_alpha, ssm_beta and ffn_latent_up shapes; shapes gemm_h leaves to gemm_f.
+#[test]
+fn prompt_gemm_large_tiles_match_short_calls_bit_for_bit() {
+    // (type, rows, cols, positions, x stride pad, y stride pad)
+    let cases = [
+        (GgmlType::BF16, 136, 320, 255, 0, 0), (GgmlType::BF16, 136, 320, 256, 0, 0), (GgmlType::BF16, 136, 320, 257, 4, 4),
+        (GgmlType::BF16, 136, 320, 513, 0, 0), (GgmlType::MXFP8, 136, 384, 256, 0, 0), (GgmlType::MXFP8, 136, 384, 300, 4, 4),
+        (GgmlType::MXFP8, 72, 3072, 300, 0, 0), (GgmlType::BF16, 24, 3072, 300, 0, 0), (GgmlType::BF16, 3072, 768, 520, 0, 0),
+        (GgmlType::BF16, 132, 320, 300, 0, 0), (GgmlType::MXFP8, 136, 320, 300, 0, 0),
+    ];
+    for (bk, gpu) in common::backends() {
+        if bk != "vulkan" { continue; }
+        let gpu = &*gpu;
+        for (i, &(ty, rows, cols, m, xp, yp)) in cases.iter().enumerate() {
+            let mut data = random_tensor(ty, rows, cols, 7 + i as u32);
+            if ty == GgmlType::MXFP8 {
+                for (j, b) in data.iter_mut().enumerate() {
+                    match (j / 33 % 7, j % 33) { (3, 0) => *b = 0, (_, 5) => *b = 0x7F, (_, 9) => *b = 0xFF, (_, 13) => *b = 0x80, _ => {} }
+                }
+            }
+            let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+            let (xs_, ys) = (cols + xp, rows + yp);
+            let w = gpu.upload(&t).unwrap();
+            let x = up(gpu, &xs(m * xs_));
+            let (y, yr) = (gpu.zeros::<f32>(m * ys).unwrap(), gpu.zeros::<f32>(m * ys).unwrap());
+            gpu.gemm_dense(&w, m, x.addr(), xs_, y.addr(), ys, 0).unwrap();
+            for c in (0..m).step_by(128) {
+                gpu.gemm_dense(&w, 128.min(m - c), x.addr() + (4 * c * xs_) as u64, xs_, yr.addr() + (4 * c * ys) as u64, ys, 0).unwrap();
+            }
+            let (got, want) = (down::<f32>(gpu, &y), down::<f32>(gpu, &yr));
+            let bad: Vec<usize> = (0..got.len()).filter(|&k| got[k].to_bits() != want[k].to_bits()).collect();
+            assert!(bad.is_empty(), "{bk} {} {rows} x {cols}, {m} positions: {} of {} outputs differ, first at {} ({} vs {})",
+                ty.name(), bad.len(), got.len(), bad[0], got[bad[0]], want[bad[0]]);
+        }
+    }
+}
 
 /// The int8 prompt GEMM of a dense matrix and of an expert tile list (on Vulkan where `gemmi_r` runs, tiles of 128 positions x 128 rows)
 /// gives the same bits as the same positions in calls of at most 32, which take the kernel for few workgroups (`gemmi_s_16`): every int8
@@ -1950,6 +1990,38 @@ fn gemv_partial_superblocks_and_q2_0() {
         gpu.swiglu(dg2.addr(), du.addr(), rows * n).unwrap();
         gpu.quant_xq(dg2.addr(), n, n, rows, q2.addr()).unwrap();
         assert_eq!(down::<u8>(gpu, &q1), down::<u8>(gpu, &q2), "{bk}: swiglu_q of 640");
+    }
+}
+
+/// The prompt GEMM of a BF16 or MXFP8 matrix over 300 positions (on Vulkan with cooperative matrices `gemm_h`, tiles
+/// of 256 x 128): a full and a partial tile of positions, 136 rows (a partial tile), MXFP8 blocks of 33 bytes at every
+/// offset in a word, BF16 rows of 320 values (K steps of 64 that are not a multiple of 128). f16 inputs as gemm_f.
+#[test]
+fn prompt_gemm_large_tiles_match_reference() {
+    let (rows, m) = (136, 300);
+    for (ty, cols) in [(GgmlType::MXFP8, 384), (GgmlType::BF16, 384), (GgmlType::BF16, 320)] {
+        let mut data = random_tensor(ty, rows, cols, 5);
+        // No E4M3 NaN codes (0x7F, 0xFF): the dequantizers read them as 0, and repacked BF16 holds none.
+        if ty == GgmlType::MXFP8 { for (i, b) in data.iter_mut().enumerate() { if i % 33 != 0 && *b & 0x7F == 0x7F { *b = 0; } } }
+        let t = Tensor { ty, cols, rows, data: &data, scale: 0.5 };
+        let x = xs(m * cols);
+        let mut wr = vec![0f32; cols];
+        for (bk, gpu) in common::backends() {
+            if !ty.gpu(bk) { continue; }
+            let gpu = &*gpu;
+            let mut want = vec![0f32; m * rows];
+            for r in 0..rows {
+                t.row(r, &mut wr);
+                for (i, xv) in x.chunks(cols).enumerate() {
+                    want[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| f16_in(bk, *a / 0.5) * f16_in(bk, *b)).sum::<f32>() * 0.5;
+                }
+            }
+            let w = gpu.upload(&t).unwrap();
+            let (dx, dy) = (up(gpu, &x), gpu.zeros::<f32>(m * rows).unwrap());
+            gpu.gemm_dense(&w, m, dx.addr(), cols, dy.addr(), rows, 0).unwrap();
+            let e = rel_l2(&down::<f32>(gpu, &dy), &want);
+            assert!(e <= 1e-4, "{bk} {} cols {cols}: prompt GEMM rel err {e}", ty.name());
+        }
     }
 }
 
