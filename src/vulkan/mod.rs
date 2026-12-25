@@ -47,6 +47,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
     ("gemmi_dp", include_bytes!("spv/gemmi_dp.spv")),
     ("gemmi_mm", include_bytes!("spv/gemmi_mm.spv")),
+    ("gemmi_r", include_bytes!("spv/gemmi_r.spv")),
+    ("gemmi_rt", include_bytes!("spv/gemmi_rt.spv")),
+    ("coop_layout", include_bytes!("spv/coop_layout.spv")),
     ("gemm_f_mm", include_bytes!("spv/gemm_f_mm.spv")),
     ("gemmi_s", include_bytes!("spv/gemmi_s.spv")),
     ("gemm_red", include_bytes!("spv/gemm_red.spv")),
@@ -321,6 +324,8 @@ struct State {
     cond: Option<vk::CommandBuffer>,
     /// Conditional rendering failed the self-test in `Vk::new`: not used.
     no_cond: bool,
+    /// The driver lays cooperative matrices out as `gemmi_r` reads them (`Vk::layout_test`).
+    gemmi_r: bool,
     /// Set by `skip_rest` when a non-fast-path MoE combine (`mb != 0`) uses conditional rendering.
     need_cond: bool,
     /// A MoE combine gave up waiting for the CPU worker since the last `stalled` (see `Backend::stalled`).
@@ -680,7 +685,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, gemmi_r: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
@@ -723,6 +728,8 @@ impl Vk {
         let t = iq_tables().0;
         v.2 = v.alloc(t.len())?;
         v.htod(&t, &v.2, 0)?;
+        let gemmi_r = v.0.coop_i8 == 16 && v.layout_test()?;
+        v.0.st().gemmi_r = gemmi_r;
         if v.0.cr.is_some() && !v.cond_test()? {
             v.0.st().no_cond = true;
             crate::say!("note: Vulkan conditional rendering failed its self-test; a CPU expert worker that is slow on \
@@ -740,6 +747,15 @@ impl Vk {
             s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
         if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
+    }
+
+    /// Whether the elements of 16 x 16 cooperative matrices are where `gemmi_r` expects them (the driver decides that).
+    fn layout_test(&self) -> anyhow::Result<bool> {
+        let (b, p) = self.buf(4, HOST)?;
+        unsafe { p.cast::<u32>().write_volatile(0) };
+        self.run("coop_layout", &[], [1, 1, 1], &[&b.addr()])?;
+        self.sync()?;
+        Ok(unsafe { p.cast::<u32>().read_volatile() } == 1)
     }
 
     /// Whether conditional rendering skips dispatches after a nonzero error word and runs them after a zero one.
@@ -1281,8 +1297,15 @@ impl Vk {
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
+    /// `Gpu::mmq` on this device. `gemmi_r` takes IQ2_XS and IQ2_S too: their scale per 16 made the int8 products slower than f16
+    /// ones (#31), with it they are faster (RX 9070 XT, 4096 x 2048: IQ2_XS 33 -> 57 TFLOP/s, IQ2_S 17 -> 55). `STRATA_MMQ` still
+    /// decides when it is set.
+    fn mmq_on(&self, ty: GgmlType) -> bool {
+        crate::cuda::Gpu::mmq(ty) || (matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && self.0.st().gemmi_r && std::env::var_os("STRATA_MMQ").is_none())
+    }
+
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
-        if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
+        if !self.mmq_on(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(q8.0.addr())); }
         let need = n_x * (cols + cols / 8 + cols / 4);
@@ -1306,7 +1329,7 @@ impl Vk {
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
-        let int8 = crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(128);
+        let int8 = self.mmq_on(ty) && cols.is_multiple_of(128);
         let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
@@ -1343,6 +1366,12 @@ impl Vk {
             return Ok(());
         }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+        // A dense matrix or an expert tile list where gemmi_r can run: gemmi_16's bits, tiles of 128 positions x 128 rows.
+        if !sm && (tiles != 0 || xrow == 0) && self.0.st().gemmi_r {
+            self.run(if tiles != 0 { "gemmi_rt" } else { "gemmi_r" }, &spec, [rows.div_ceil(128), grid[1], 1], &args)?;
+            if tiles != 0 { self.run("gemmi_s_16", &spec, grid, &args)?; }
+            return Ok(());
+        }
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
         let kernel = if self.0.coop_i8 == 0 { if self.0.mm { "gemmi_mm" } else { "gemmi_dp" } } else if sm { gks } else { gk };
         if kernel == "gemmi_dp" {
@@ -1405,7 +1434,7 @@ fn drm_free(dev: &std::path::Path) -> Option<usize> {
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
     // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
-    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && self.mmq_on(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
