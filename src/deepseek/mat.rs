@@ -3311,8 +3311,19 @@ pub(crate) mod dev {
             let (qkv, mixed, al, be, gt, rd) = (at(0), at(1), at(2), at(3), at(4), at(5));
             let outs = [qkv, qkv + 4 * (h * dk) as u64, qkv + 4 * (h * dk * (1 + r)) as u64, al, be, gt];
             for i in 0..6 { p.be.gemv(&ts[i], x, outs[i]).ok()?; }
-            p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
-            p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if p.be.name() == "vulkan" && dk == 128 && dv % 4 == 0 && r == 3 {
+                // The prompt chunk's kernels at nt = 1: nemo_gdp runs one workgroup per head with a state row per
+                // invocation, uncoalesced, and took ~165 us a layer; the scan spreads the rows over h * dv / 4 waves.
+                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 1, h * (1 + r)).ok()?;
+                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, 1).ok()?;
+                // The scan's per-head records at the end of `g.work` (`nemo_gdp_new`'s caller leaves them room).
+                let rec = g.work.addr() + (g.work.len() / 4 - 16 * h) as u64 * 4;
+                if g.work.len() / 4 < offs[5] + h * dv + 16 * h { return None; }
+                p.be.nemo_gdp_ring(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, rec, h, dk, dv, r, 1, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            } else {
+                p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
+                p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            }
             p.be.gemv(&ts[6], rd, y).ok()?;
             drop(owned);
             Some(())

@@ -1010,7 +1010,8 @@ impl<'a> NemoModel<'a> {
         let cfg = &self.cfg;
         let (h, dv, r) = (cfg.n_group, cfg.d_value, HOUSEHOLDER);
         let ch = h * (cfg.d_state + r * (cfg.d_state + dv));
-        let work = cfg.n_embd + 2 * ch + h + r * h + 2 * h * dv + cfg.n_embd;
+        // The last 16 h floats: the decode scan's records (`Dev::nemo_gdp_dev`).
+        let work = cfg.n_embd + 2 * ch + h + r * h + 2 * h * dv + cfg.n_embd + 16 * h;
         let mut out = vec![];
         for (il, l) in self.layers.iter().enumerate() {
             let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &l.mixer else { out.push(None); continue };
@@ -1057,6 +1058,7 @@ impl<'a> NemoModel<'a> {
         }
         Some(nd::NemoDev {
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
+            hid: nd::zeros(d, self.layers.iter().map(|l| match &l.ffn { Some((_, _, Ffn::Dense { up, .. })) => up.rows, _ => 1 }).max().unwrap_or(1))?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, layers,
@@ -1952,6 +1954,9 @@ impl<'a> NemoModel<'a> {
         let lock = || dev::get().unwrap().lock().unwrap();
         nd.embed(&lock(), &emb).expect("nemochonk: embed");
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
+        // `STRATA_NEMO_NODENSE_DEV=1`: the dense FFN runs from a readback (`dense`).
+        let dense_dev = std::env::var_os("STRATA_NEMO_NODENSE_DEV").is_none();
+        enum FfnIn { Host((Vec<f32>, Option<Vec<f32>>)), Moe((Vec<f32>, Vec<f32>, Vec<f32>)), Done }
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
             let l = &self.layers[il];
@@ -1966,7 +1971,12 @@ impl<'a> NemoModel<'a> {
                         nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps),
                 }.expect("nemochonk: mixer on the GPU");
                 t_mix += t1.elapsed().as_secs_f64();
-                l.ffn.as_ref().map(|_| nd.ffn_in(&d, il, cfg.eps).expect("nemochonk: FFN input"))
+                match &l.ffn {
+                    None => None,
+                    // Dense FFN with both matrices in VRAM: wholly on the card, no readback.
+                    Some((_, _, Ffn::Dense { up, down })) if dense_dev && nd.ffn_dense(&d, il, up, down, cfg.eps).is_some() => Some(FfnIn::Done),
+                    Some(_) => Some(FfnIn::Host(nd.ffn_in(&d, il, cfg.eps).expect("nemochonk: FFN input"))),
+                }
             };
             if let Some(want) = self.chk_mid.get(il) {
                 let got = nd.streams(&lock()).unwrap();
@@ -1974,14 +1984,16 @@ impl<'a> NemoModel<'a> {
                 eprintln!("CHECK dev layer {il} mixer: streams rel err {:.2e}", (num / den.max(1e-30)).sqrt());
             }
             let t1 = std::time::Instant::now();
-            if let (Some((_, _, ffn)), Some((curs, routed))) = (&l.ffn, fin) {
-                let curs = vec![curs];
-                let upd = match ffn {
-                    Ffn::Dense { up, down } => self.dense(up, down, &curs),
-                    Ffn::Moe { .. } => self.moe(il, &curs, &[routed.unwrap()]),
-                };
-                nd.ffn_out(&lock(), il, &upd[0]).expect("nemochonk: FFN output");
-            }
+            let upd = match (&l.ffn, fin) {
+                (Some((_, _, ffn)), Some(FfnIn::Host((curs, routed)))) => {
+                    let curs = vec![curs];
+                    Some(match ffn {
+                        Ffn::Dense { up, down } => self.dense(up, down, &curs),
+                        Ffn::Moe { .. } => self.moe(il, &curs, &[routed.unwrap()]),
+                    })
+                }
+                _ => None,
+            };
             t_ffn += t1.elapsed().as_secs_f64();
             if let Some(want) = self.chk.get(il) {
                 let got = nd.streams(&lock()).unwrap();
