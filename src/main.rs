@@ -5604,6 +5604,24 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
 /// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
 /// while still inside a `<think>` block. The close must match the next turn’s rendered history.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
+/// Debug: with `STRATA_TOPK=k`, log the k most likely next tokens and their log-probabilities as one JSON line
+/// (`topk: [[text, logprob], ...]`). Only the tokens `decode` picks from the logits pass here: with speculation on,
+/// send a `logit_bias` (or a grammar) so that every token does.
+fn log_topk(tok: &Tokenizer, logits: &[f32]) {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let k = *K.get_or_init(|| std::env::var("STRATA_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if k == 0 { return; }
+    let max = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let lse = max + logits.iter().map(|&x| ((x - max) as f64).exp()).sum::<f64>().ln() as f32;
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    let k = k.min(idx.len());
+    idx.select_nth_unstable_by(k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
+    idx.truncate(k);
+    idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let top: Vec<_> = idx.iter().map(|&i| json!([tok.decode(&[i as u32]).unwrap_or_default(), logits[i] - lse])).collect();
+    say!("topk: {}", serde_json::Value::Array(top));
+}
+
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
           think_cap: Option<(bool, usize, bool)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
@@ -5645,7 +5663,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         stop
     }} }
     'outer: while out.len() < n {
-        let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
+        let next = match ahead.take() { Some(t) => t, None => { log_topk(tok, &logits); smp.pick(&logits)? as u32 } };
         if eos.contains(&next) { stopped = true; break; }
         let mut feed = false;
         // The first token goes out before the forward that feeds it (time to first token); each step below returns
