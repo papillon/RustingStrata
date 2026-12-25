@@ -304,6 +304,45 @@ fn qwen4_gpu_matches_cpu() {
     spec_matches_greedy(&m, &tok);
 }
 
+/// Released Qwen4-35B-A3B: its draft block (`blk.40`) has an indexer, so the head selects its attention cells with
+/// QSA as the main layers do (top_k lowered to 8 cells so a short prompt runs sparse). The draft after a chunked
+/// prefill (the head's prompt rows pool their keys in `prefill_chunk`) and after `step_all` (TMAX rows a forward: the
+/// head's catch-up rows stop at K/V and the pooled keys, `kv_only`) matches `Model::mtp_step` stepped over the prompt.
+#[test]
+fn qwen4_mtp_qsa_draft_matches_cpu() {
+    use rusting_strata::model::Mtp;
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let mut m = Model::load(&g).unwrap();
+    m.cfg.idx_top_k = 8;
+    let ids = Tokenizer::from_gguf(&g).unwrap().encode("The capital of France is Paris. The capital of Italy is Rome. \
+        The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of Portugal is").unwrap();
+    // The CPU hidden states once; the head is replayed over them for each GPU run.
+    let mut st = State::new(&m.cfg);
+    let (mut hs, mut last) = (vec![], vec![]);
+    for &t in &ids { let (l, x) = m.step_h(&mut st, t); last = l; hs.push(x); }
+    let next = ops::argmax(&last) as u32;
+    for short in [0, 1 << 20] {
+        for (bk, gpu) in common::backends() {
+            let mut gm = GpuModel::load(&m, gpu, 256, 16, usize::MAX / 2, 1).unwrap();
+            gm.short = short; // 0: the chunked prefill (chunks of 16); else `step_all`
+            let gn = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
+            assert_eq!(gn, next, "{bk}: the main model's next token differs");
+            let hid = gm.hidden().unwrap();
+            let got = gm.mtp_draft(next, 0).unwrap();
+            let mut mtp = Mtp::default();
+            for (h, &t) in hs.iter().zip(&ids[1..]) { m.mtp_step(&mut mtp, h, t); }
+            let want = m.mtp_step(&mut mtp, &hid, next).0;
+            let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
+            let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("{bk} short {short}: {} prompt tokens, draft {} vs {}, max |dlogit| {diff:.4} (range {range:.2})",
+                      ids.len(), ops::argmax(&got), ops::argmax(&want));
+            assert!(ops::argmax(&got) == ops::argmax(&want) && diff <= 0.05 * range, "{bk} short {short}: the draft differs");
+        }
+    }
+}
+
 /// An image prompt drops the MTP head. The states the prompt cache kept with it (a parked system prompt, the stash)
 /// hold the head's buffers, so they must not come back after that: a prompt that starts with such a system prompt
 /// failed with "saved state does not fit". The image prompt (here without images) gets the logits of a fresh prefill.
