@@ -666,6 +666,9 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
   With `--cache-ram 0` it parks up to 2048 MB per model.
+- NemoChonk parks conversations the same way. A client that names them with `prompt_cache_key` can drop one it is done with,
+  such as a finished helper's: `POST /slots/0?action=erase` with `{"prompt_cache_key": "..."}` and the admin key. Without
+  the name it drops the last one answered.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Slot save and restore

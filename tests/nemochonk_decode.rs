@@ -959,6 +959,171 @@ fn mtp_card_steps_without_admission_match_the_host() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `serve` parks a conversation another request replaces: taken out, another one read and answered, put back, it goes on
+/// as if nothing had come between, also from a checkpoint made while the rows were in the card's decode caches, and a
+/// conversation forked at a checkpoint of a parked one equals one read afresh and leaves the parked one whole.
+#[test]
+fn a_parked_conversation_goes_on_as_if_never_replaced() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_park_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_park.gguf");
+    build_mtp(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let close = |what: &str, a: &[f32], b: &[f32]| {
+        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+        let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("{what}: max diff {max:.5} of a logit range {range:.3}");
+        assert!(max <= 0.002 * range, "{what}: {max} of a range {range}");
+    };
+    for (mtp, n) in [(false, 1500), (false, 2300), (true, 1500), (true, 2300)] {
+        // SAFETY: ENV_LOCK held.
+        unsafe { if mtp { std::env::set_var("STRATA_NEMO_MTP", "1") } else { std::env::remove_var("STRATA_NEMO_MTP") } }
+        let mut m = NemoModel::new(&g).unwrap();
+        let (prompt, cont, other) = (toks(n, 5), toks(300, 9), toks(2600, 2));
+        // One token drafted and verified where there is a draft block, else a plain step; returns the logits after it.
+        let step = |m: &mut NemoModel, t: u32| if mtp { let d = m.mtp_draft(t).unwrap(); m.mtp_verify(t, d).unwrap().1 } else { m.step(t).unwrap() };
+        let run = |m: &mut NemoModel, between: &mut dyn FnMut(&mut NemoModel)| {
+            m.reset();
+            m.prefill(&prompt).unwrap();
+            m.step(3).unwrap();
+            between(m);
+            let a = m.step(4).unwrap();
+            let b = m.prefill(&cont).unwrap();
+            let c = step(m, 11);
+            [a, b, c]
+        };
+        let plain = run(&mut m, &mut |_| ());
+        let busy = |m: &mut NemoModel| { m.prefill(&other).unwrap(); m.step(7).unwrap(); m.step(8).unwrap(); };
+        let parked = run(&mut m, &mut |m| { let p = m.park(); assert!(p.bytes() > 0 && m.toks.is_empty()); busy(m); m.unpark(p); });
+        for (i, (a, b)) in parked.iter().zip(&plain).enumerate() { close(&format!("mtp {mtp}, {n} tokens, logits {i} after unpark"), a, b); }
+        // A checkpoint after the prompt, tokens past it, parked; then a fork there, and the parked one itself.
+        let ck = |m: &mut NemoModel| { m.reset(); m.prefill(&prompt).unwrap(); m.step(3).unwrap(); let mut c = m.checkpoint(); for t in 20..30 { m.step(t).unwrap(); } let p = m.park(); c.rows_to_host(); (c, p) };
+        let (c, p) = ck(&mut m);
+        busy(&mut m);
+        m.fork(&p, &c);
+        let f = [m.step(4).unwrap(), m.prefill(&cont).unwrap(), step(&mut m, 11)];
+        for (i, (a, b)) in f.iter().zip(&plain).enumerate() { close(&format!("mtp {mtp}, {n} tokens, logits {i} after fork"), a, b); }
+        m.unpark(p);
+        let on = m.step(31).unwrap();
+        m.reset();
+        m.prefill(&prompt).unwrap();
+        for t in std::iter::once(3).chain(20..30) { m.step(t).unwrap(); }
+        close(&format!("mtp {mtp}, {n} tokens, the forked one itself"), &on, &m.step(31).unwrap());
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_NOADMIT"); std::env::remove_var("STRATA_NEMO_MTP"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Several conversations in one model in a random order, each step after a park, an unpark, a fork or a restore, and every
+/// logit against the same conversation in a model of its own, where nothing is ever parked.
+#[test]
+fn conversations_in_turn_stay_apart() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if rusting_strata::vulkan::Vk::new(0).is_err() { return eprintln!("SKIP: no Vulkan device"); }
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_turns_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_turns.gguf");
+    build_mtp(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe {
+        std::env::set_var("STRATA_DS_GPU", "1");
+        std::env::set_var("STRATA_DS_BACKEND", "vulkan");
+        std::env::set_var("STRATA_NEMO_FAST", "1");
+        std::env::set_var("STRATA_NEMO_NOADMIT", "1");
+        std::env::set_var("STRATA_NEMO_MTP", "1");
+    }
+    let g = Gguf::open(&path).unwrap();
+    let (seeds, rounds) = (2u64, 12);
+    let mut worst = 0f32;
+    for seed in 0..seeds {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed + 1);
+        let mut rnd = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+        let mut m = NemoModel::new(&g).unwrap();
+        // What each conversation was fed: a prompt piece, or single tokens (drafted and verified, or plain steps).
+        #[derive(Clone)]
+        enum Fed { Prompt(Vec<u32>), Step(u32), Draft(u32) }
+        fn feed(m: &mut NemoModel, f: &Fed) -> Vec<f32> {
+            match f {
+                Fed::Prompt(t) => m.prefill(t).unwrap(),
+                Fed::Step(t) => m.step(*t).unwrap(),
+                // A rejected draft leaves the state of the one token, as `Step`.
+                Fed::Draft(t) => { let d = m.mtp_draft(*t).unwrap(); m.mtp_verify_pick(*t, d, |_| u32::MAX).unwrap().1 }
+            }
+        }
+        let mut talks: Vec<(Vec<Fed>, Option<rusting_strata::nemochonk::forward::Parked>)> = vec![];
+        let mut cur: Option<usize> = None;
+        let mut log = vec![];
+        for _ in 0..rounds {
+            let to = if talks.len() < 2 || (talks.len() < 5 && rnd(4) == 0) { talks.push((vec![], None)); talks.len() - 1 } else { rnd(talks.len()) };
+            if cur != Some(to) {
+                if let Some(c) = cur { talks[c].1 = Some(m.park()); }
+                match talks[to].1.take() { Some(p) => m.unpark(p), None => m.reset() }
+                cur = Some(to);
+            }
+            let mut fork: Option<Vec<Fed>> = None;
+            // The last thing of a turn is a step: the card keeps the logits of a draft it rejects.
+            let mut last = vec![];
+            for i in (0..2 + rnd(4)).rev() {
+                let f = match if talks[to].0.is_empty() { 0 } else if i == 0 { 5 } else { rnd(6) } {
+                    0 => { let (n, s) = ([3, 40, 300, 1900, 2300][rnd(5)], rnd(50)); Fed::Prompt(toks(n, s)) }
+                    1 | 2 => Fed::Draft(rnd(VOCAB) as u32),
+                    _ => Fed::Step(rnd(VOCAB) as u32),
+                };
+                last = feed(&mut m, &f);
+                talks[to].0.push(f);
+            }
+            if rnd(3) == 0 && talks.len() < 6 {
+                // A checkpoint here, more tokens, parked; a new conversation goes on from the checkpoint.
+                let mut c = m.checkpoint();
+                fork = Some(talks[to].0.clone());
+                for _ in 0..1 + rnd(12) { let f = Fed::Step(rnd(VOCAB) as u32); feed(&mut m, &f); talks[to].0.push(f); }
+                let p = m.park();
+                c.rows_to_host();
+                m.fork(&p, &c);
+                talks[to].1 = Some(p);
+            }
+            log.push((to, talks[to].0.len(), last.len()));
+            if let Some(mut f) = fork {
+                let s = Fed::Step(rnd(VOCAB) as u32);
+                last = feed(&mut m, &s);
+                f.push(s);
+                talks.push((f, None));
+                cur = Some(talks.len() - 1);
+            }
+            let now = cur.unwrap();
+            let fed = talks[now].0.clone();
+            let kept = m.park();
+            m.reset();
+            let mut want = vec![];
+            for f in &fed { want = feed(&mut m, f); }
+            // After a fork or a plain turn, `last` is the logits after the last thing fed.
+            let n = m.toks.len();
+            assert_eq!(n, kept.toks.len(), "seed {seed}: {log:?}");
+            assert_eq!(m.toks, kept.toks, "seed {seed}: {log:?}");
+            m.reset();
+            m.unpark(kept);
+            let range = want.iter().cloned().fold(f32::MIN, f32::max) - want.iter().cloned().fold(f32::MAX, f32::min);
+            let max = last.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            worst = worst.max(max / range);
+            assert!(last.len() == want.len() && max <= 0.002 * range, "seed {seed}, conversation {now} of {n} tokens: {max} of a range {range}; {log:?}");
+        }
+    }
+    eprintln!("{seeds} orders of {rounds} turns, worst difference {:.6} of the logit range", worst);
+    // SAFETY: ENV_LOCK held.
+    unsafe { std::env::remove_var("STRATA_NEMO_NOADMIT"); std::env::remove_var("STRATA_NEMO_MTP"); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A checkpoint, decode tokens whose rows the card's caches take, a restore, and a continuation short enough to run
 /// on the host (it puts no rows up): the next token on the card must read the continuation's rows there, not the
 /// rows the dropped decode tokens left at the same positions. Against the same pieces read afresh.

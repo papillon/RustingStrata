@@ -460,6 +460,10 @@ Much of this path follows [Basalt](https://github.com/jesdga95/basalt)'s for the
   `--fixed-experts` all of these experts run on the card.
 - `serve` keeps up to 8 checkpoints of a conversation in RAM (about 32 MB each), so a follow-up request reads only what is
   new, also when the client leaves the thinking out of the history.
+- A request with another history, such as an agent's helper or a second client, parks the conversation in host memory, up
+  to `--cache-ram` (about 12 KB a token) and while 2.5 GB of RAM stay free. The next request that continues it takes it
+  back. When room runs out, the oldest never returned to go first and one that waits for the result of a tool call last. A
+  client that is done with one frees it: see [Prompt caching](USAGE.md#prompt-caching).
 - A prompt is read in chunks of 8192 tokens. Where the card has no room for one, the chunk is halved for that prompt,
   down to 1024. `--chunk N` fixes the size: if it does not fit, the layers run one by one through host memory, with a
   warning. On CUDA stay at 1024 or less: above it sparse attention runs on the CPU. With `--chunk dynamic` each prompt takes the largest size that fits, from 16384 tokens
