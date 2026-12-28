@@ -707,6 +707,9 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   Snapshot version 3 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
   for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
+- NemoChonk parks conversations the same way. A client that names them with `prompt_cache_key` can drop one it is done with,
+  such as a finished helper's: `POST /slots/0?action=erase` with `{"prompt_cache_key": "..."}` and the admin key. Without
+  the name it drops the last one answered.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Context checkpoints

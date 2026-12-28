@@ -142,6 +142,60 @@ pub enum Logits { Row(Vec<f32>), Best(Vec<(u32, f32)>, f32) }
 /// card's caches.
 struct Ahead { p0: usize, id: u32, card: bool }
 
+impl Checkpoint {
+    /// The model's rows are in host memory now (`NemoModel::park`): what the device's decode caches held is there too.
+    pub fn rows_to_host(&mut self) { self.kv_dev = false; }
+    /// Host bytes of the recurrent states.
+    pub fn bytes(&self) -> usize { rec_bytes(&self.rec) + 4 * self.toks.len() }
+}
+
+fn rec_bytes(rec: &[Rec]) -> usize { rec.iter().map(|r| 4 * (r.conv.len() + r.state.len())).sum() }
+
+/// The rows of a `Kv` in a parked conversation, in half precision: every path rounds them to it (`round_f16`, `nemo_kv`).
+struct Rows {
+    k: Vec<f16>,
+    v: Vec<f16>,
+    idx: Vec<f16>,
+}
+
+impl Rows {
+    fn of(kv: Kv) -> Rows {
+        use half::slice::HalfFloatSliceExt;
+        let half = |x: Vec<f32>| {
+            let mut h = vec![f16::ZERO; x.len()];
+            h.convert_from_f32_slice(&x);
+            debug_assert!(h.iter().zip(&x).all(|(h, x)| h.to_f32() == *x), "nemochonk: a cache row not in half precision");
+            h
+        };
+        Rows { k: half(kv.k), v: half(kv.v), idx: half(kv.idx) }
+    }
+    /// The first `n` rows, with `hd` values of K and of V and `id` of the indexer key each; none of a recurrent layer.
+    fn first(&self, n: usize, hd: usize, id: usize) -> Kv {
+        use half::slice::HalfFloatSliceExt;
+        if self.k.is_empty() { return Kv::default(); }
+        let full = |h: &[f16]| { let mut x = vec![0f32; h.len()]; h.convert_to_f32_slice(&mut x); x };
+        Kv { k: full(&self.k[..n * hd]), v: full(&self.v[..n * hd]), idx: full(&self.idx[..n * id]), sparse: None }
+    }
+    fn bytes(&self) -> usize { 2 * (self.k.len() + self.v.len() + self.idx.len()) }
+}
+
+/// A conversation taken out of a `NemoModel` (`park`): all that `reset` drops, in host memory. The rows are the model's
+/// own host copies; the card's go, and come up again with the next step there.
+pub struct Parked {
+    pub toks: Vec<u32>,
+    rec: Vec<Rec>,
+    kv: Vec<Rows>,
+    /// The MTP head's rows, and where it stood.
+    mtp: Option<(Rows, mtp::HeadAt)>,
+}
+
+impl Parked {
+    pub fn bytes(&self) -> usize {
+        4 * self.toks.len() + rec_bytes(&self.rec) + self.kv.iter().map(Rows::bytes).sum::<usize>()
+            + self.mtp.as_ref().map_or(0, |(k, at)| k.bytes() + at.bytes())
+    }
+}
+
 pub struct NemoModel<'a> {
     pub cfg: NemoConfig,
     tok_embd: Embd<'a>,
@@ -1093,6 +1147,17 @@ impl<'a> NemoModel<'a> {
     pub fn arena_tensors(&self) -> usize { self._homes.len() }
 
     pub fn reset(&mut self) {
+        self.clear();
+        // The experts get the room of the rows back; with `--fixed-experts` none would come, and the next context takes it.
+        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() {
+            let mut d = d.lock().unwrap();
+            if d.follows_text() { d.tier_grow(false); }
+        }
+    }
+
+    /// `reset` where another conversation follows at once (`park`): its rows take the room, and what they leave goes to
+    /// the experts with its next prompt.
+    fn clear(&mut self) {
         self.flush_route();
         for r in &mut self.rec { r.conv.fill(0.0); r.state.fill(0.0); }
         self.on_device = false;
@@ -1108,11 +1173,6 @@ impl<'a> NemoModel<'a> {
         self.rows.clear();
         if let Some(h) = &mut self.mtp { h.reset(); }
         *self.uses.lock().unwrap() = Default::default();
-        // The experts get the room of the rows back; with `--fixed-experts` none would come, and the next context takes it.
-        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() {
-            let mut d = d.lock().unwrap();
-            if d.follows_text() { d.tier_grow(false); }
-        }
     }
 
     /// Snapshot the state after `toks` for `restore` (see `Checkpoint`): the recurrent states come from where they
@@ -1154,6 +1214,47 @@ impl<'a> NemoModel<'a> {
         (self.prompt_end, self.prompt_total) = (n, 0);
         self.chunk_found.1 = 0;
         if let Some(h) = &c.head { self.head_back(h); }
+    }
+
+    /// Host bytes a token's K, V and indexer rows take while its conversation is in the model.
+    pub fn host_row_bytes(&self) -> usize {
+        let attn = (0..self.cfg.n_layer).filter(|&il| !self.cfg.recurrent(il)).count() + self.mtp.is_some() as usize;
+        4 * attn * (2 * self.cfg.head_dim + self.cfg.idx_dim)
+    }
+
+    /// Take the conversation out, for `unpark` or `fork` later; the model is empty.
+    pub fn park(&mut self) -> Parked {
+        // Neither a step begun ahead of its token nor drafts still being checked are part of it.
+        self.flush_route();
+        if self.drafts_open() { self.rollback(None).expect("nemochonk: take back drafts"); }
+        self.kv_to_host();
+        self.rec_to_host();
+        let kv = self.kv.par_iter_mut().map(|k| Rows::of(std::mem::take(k))).collect();
+        let mtp = self.head_park();
+        let p = Parked { toks: std::mem::take(&mut self.toks), rec: self.rec.clone(), kv, mtp };
+        self.clear();
+        p
+    }
+
+    /// Go on with a parked conversation in place of the model's own.
+    pub fn unpark(&mut self, p: Parked) {
+        let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
+        self.clear();
+        self.kv = p.kv.par_iter().map(|k| k.first(p.toks.len(), hd, id)).collect();
+        if let Some((kv, at)) = &p.mtp { self.head_unpark(kv, at); }
+        (self.toks, self.rec) = (p.toks, p.rec);
+    }
+
+    /// Start a conversation from checkpoint `c` of the parked `p`, which stays: only the rows before it are copied.
+    pub fn fork(&mut self, p: &Parked, c: &Checkpoint) {
+        let n = c.toks.len();
+        assert!(p.toks.starts_with(&c.toks), "nemochonk: a checkpoint of another sequence");
+        let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
+        self.clear();
+        self.toks = c.toks.clone();
+        self.rec.clone_from(&c.rec);
+        self.kv = p.kv.par_iter().map(|k| k.first(n, hd, id)).collect();
+        if let (Some((kv, _)), Some(at)) = (&p.mtp, &c.head) { self.head_unpark(kv, at); }
     }
 
     /// The card's caches count at most `n` rows as written: the rows past them were dropped (`restore`).

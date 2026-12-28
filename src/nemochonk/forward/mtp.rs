@@ -55,6 +55,10 @@ struct Snap { p: usize, nt: usize, kept: usize, rec: Option<Vec<Rec>> }
 #[derive(Clone)]
 pub(super) struct HeadAt { done: usize, hs: Vec<Row> }
 
+impl HeadAt {
+    pub fn bytes(&self) -> usize { self.hs.iter().map(|r| if let Row::Host(h) = r { 4 * h.len() } else { 0 }).sum() }
+}
+
 impl Head<'_> {
     pub fn reset(&mut self) {
         self.kv = Kv::default();
@@ -430,6 +434,22 @@ impl<'a> NemoModel<'a> {
             }
         }
         Some(at)
+    }
+
+    /// Whether drafts of the last `verify` are neither accepted nor taken back.
+    pub(super) fn drafts_open(&self) -> bool { self.mtp.as_ref().is_some_and(|h| h.snap.is_some()) }
+
+    /// The head's part of `park`: its rows, which `kv_to_host` has brought to the host, and where it stands.
+    pub(super) fn head_park(&mut self) -> Option<(Rows, HeadAt)> {
+        let at = self.head_saved()?;
+        Some((Rows::of(std::mem::take(&mut self.mtp.as_mut()?.kv)), at))
+    }
+
+    /// After a `clear`: the head stands at `at` of a parked conversation, whose rows of it are `rows`.
+    pub(super) fn head_unpark(&mut self, rows: &Rows, at: &HeadAt) {
+        let (hd, id) = (self.cfg.head_dim, self.cfg.idx_dim);
+        let Some(mt) = &mut self.mtp else { return };
+        (mt.kv, mt.done, mt.hs) = (rows.first(at.done, hd, id), at.done, at.hs.clone());
     }
 
     /// The head goes back to `at`, a state it had since the last `reset`: its cache rows before that are as they were.

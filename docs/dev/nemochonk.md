@@ -54,6 +54,10 @@ Both `check` and model loading reject files with `prism.hadamard.version`. Use a
   gives `low`. The template has no level without reasoning, so thinking cannot be switched off.
 - The recurrent state and the K/V cannot be cut back. In fast mode `serve` continues from a checkpoint of the
   conversation. Without it a request reuses the cache only when its prompt starts with every token fed before.
+- A request with another history, such as an agent's helper or a second client, parks the conversation in host memory, up
+  to `--cache-ram` (about 12 KB a token) and while 2.5 GB of RAM stay free. The next request that continues it takes it
+  back. When room runs out, the oldest never returned to go first and one that waits for the result of a tool call last. A
+  client that is done with one frees it: see [Prompt caching](../USAGE.md#prompt-caching).
 
 ## GPU paths (fast mode)
 
