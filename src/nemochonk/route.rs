@@ -664,9 +664,11 @@ fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mps
     let mut seq = match rx.recv() { Ok(s) => s, Err(_) => return };
     let mut next = 0usize;
     let mut sc = WorkerScratch::new();
+    // When the last request or step came: between answers of a server that is minutes ago.
+    let mut last = std::time::Instant::now();
     loop {
         match rx.try_recv() {
-            Ok(s) => { seq = s; next = 0; }
+            Ok(s) => { seq = s; next = 0; last = std::time::Instant::now(); }
             Err(mpsc::TryRecvError::Disconnected) => return,
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -674,6 +676,20 @@ fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mps
         if let Some(sl) = (next..l).find(|&sl| req(sl, seq)) {
             process_layer(exps, lay, at(sl, 0), sl, seq, busy, &mut sc);
             next = sl + 1;
+            last = std::time::Instant::now();
+            continue;
+        }
+        // Nothing for 20 ms: no step is running. Wait for the next one, which `begin_step` announces and so wakes the
+        // thread at once; the look at the mailbox every now and then is for a step the card is unusually slow with.
+        // Spinning on here kept a core at 90 % for as long as the model was loaded.
+        let quiet = last.elapsed();
+        if quiet > std::time::Duration::from_millis(20) {
+            let nap = std::time::Duration::from_millis(if quiet < std::time::Duration::from_secs(1) { 1 } else { 20 });
+            match rx.recv_timeout(nap) {
+                Ok(s) => { seq = s; next = 0; last = std::time::Instant::now(); }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
             continue;
         }
         // Nothing pending: spin for a while, then nap until a new step's sequence arrives.
@@ -681,7 +697,7 @@ fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mps
         let mut woke = false;
         while t0.elapsed() < std::time::Duration::from_millis(1) {
             match rx.try_recv() {
-                Ok(s) => { seq = s; next = 0; woke = true; break; }
+                Ok(s) => { seq = s; next = 0; woke = true; last = std::time::Instant::now(); break; }
                 Err(mpsc::TryRecvError::Disconnected) => return,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -691,7 +707,7 @@ fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mps
         }
         if woke { continue; }
         match rx.recv_timeout(std::time::Duration::from_micros(50)) {
-            Ok(s) => { seq = s; next = 0; }
+            Ok(s) => { seq = s; next = 0; last = std::time::Instant::now(); }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
