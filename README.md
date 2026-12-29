@@ -49,6 +49,10 @@ Fast mode rounds differently from the default path, so answers can differ slight
 - NemoChonk: [#594](https://github.com/RustingStudio/RustingStrata/pull/594), experts chosen on the GPU, MTP drafts and short prompts that start faster. The prompt path this builds on, [#521](https://github.com/RustingStudio/RustingStrata/pull/521) and [#531](https://github.com/RustingStudio/RustingStrata/pull/531), is in RustingStrata since 1.9.0
 - Prompts of other quantized models on RDNA4: a faster int8 kernel, for example 453 to 902 tok/s on Qwen3.8-27B
 - Qwen4: faster prefill with long prompts, and faster decode
+- LoRA adapters for NemoChonk at run time, with `--lora`
+- `serve` parks a conversation when another request replaces it
+- A model stuck in a thinking loop gets help: the repeated tokens are banned for a moment
+- The CPU expert worker sleeps between answers
 
 The commits are in order and each explains one step. [What we tried](docs/WHAT_WE_TRIED.md) lists what helped and what didn't.
 

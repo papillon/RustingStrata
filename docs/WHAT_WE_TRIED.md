@@ -4,7 +4,7 @@ Most experts of these models do not fit in VRAM. They stay in RAM, and the GPU c
 
 Measured in December 2026 with RustingStrata on Vulkan (Linux, RADV): RX 9070 XT 16 GB, Ryzen 9 5950X, 64 GB DDR4. Qwen4 35B-A3B unless noted. Other machines will differ, mainly with faster RAM.
 
-The selected keys for Qwen4 are in RustingStrata's `main`. The rest of what helped is only in this fork so far.
+The selected keys for Qwen4 are in RustingStrata's `main`, and since 1.9.0 the faster prefill for NemoChonk too: the transfer queue, experts in memory the driver allocated, prompts that stay on the GPU, and the lent VRAM. The rest of what helped is only in this fork so far.
 
 ## What helped
 
