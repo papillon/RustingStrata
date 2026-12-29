@@ -345,6 +345,9 @@ pub struct ExpertCache {
     last_resize: ResizeTelemetry,
     /// Every expert lies in host memory the device copies from in place (`experts_in_place`, `--arena` on Vulkan).
     in_place: bool,
+    /// The decode swaps whose copies may still run beside the forward (`place_beside`): (layer, expert, slot) of each
+    /// incoming expert, and the `side_mark` after the copies.
+    pending: Option<(Vec<(usize, usize, usize)>, usize)>,
 }
 
 /// Whether every routed expert of the MoE layers in `layers` lies in host memory `gpu` copies from in place
@@ -574,7 +577,7 @@ impl ExpertCache {
         let mapped_ranges = std::mem::take(&mut mapped_guard.ranges);
         drop(mapped_guard);
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            mapped_ranges, arena: arena.is_some() && !mapped, addressing, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false };
+            mapped_ranges, arena: arena.is_some() && !mapped, addressing, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false, pending: None };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -587,6 +590,7 @@ impl ExpertCache {
 
     /// Fill the empty pools, hottest expert first by `counts` (the profile at the load); ties (and no profile) keep
     fn fill(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, load: bool) -> anyhow::Result<()> {
+        self.swap_join(gpu)?;
         debug_assert!(!self.mapped, "a mapped cache has no pools to fill");
         let n = self.n_expert;
         let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
@@ -643,6 +647,7 @@ impl ExpertCache {
     ///   graph invalidation on any partial mutation.
     pub fn resize(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         self.ensure_available()?;
+        self.swap_join(gpu)?;
         if !self.can_resize_pools() { return Ok(false); }
         if self.indirect() {
             return self.resize_indirect(m, gpu, budget, None);
@@ -830,7 +835,8 @@ impl ExpertCache {
         true
     }
 
-    /// Every expert lies in place (`experts_in_place`): `fit_below` keeps no host copy of the experts it pushes out.
+    /// Every expert lies in place (`experts_in_place`): decode swaps may run beside the forwards, and `fit_below` keeps
+    /// no host copy of the experts it pushes out.
     pub(crate) fn set_in_place(&mut self) { self.in_place = !self.mapped; }
 
     pub(crate) fn has_pinned_evicted(&self) -> bool {
@@ -879,6 +885,7 @@ impl ExpertCache {
         anyhow::ensure!(!self.indirect(), "fit_below does not support indirect expert addressing");
         anyhow::ensure!(!gpu.beside_active(), "fit_below runs outside a block that splits the queues (beside, batch, a copy block), so its copies share one");
         anyhow::ensure!(self.arena, "fit_below moves the pools of one arena, not separately allocated ones");
+        self.swap_join(gpu)?;
         if self.pools.is_empty() { return Ok((limit, false)) }
         let mut changed = false;
         let (mut out, mut back) = (0, 0);
@@ -1247,6 +1254,7 @@ impl ExpertCache {
     /// Returns whether any layer's full-residency status changed (callers must clear captured graphs when `true`).
     pub fn settle(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<bool> {
         self.ensure_available()?;
+        self.swap_join(gpu)?;
         if self.mapped { self.prompt.fill(0.0); return Ok(false); }
         anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
         let mut changed = false;
@@ -1261,7 +1269,7 @@ impl ExpertCache {
             } else {
                 usize::MAX
             };
-            let res = self.swap(m, gpu, max_swaps);
+            let res = self.swap(m, gpu, max_swaps, false);
             if let Some(k) = kept { self.counts = k; }
             self.prompt.fill(0.0);
             changed = res?;
@@ -1325,21 +1333,35 @@ impl ExpertCache {
         anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
-        self.swap(m, gpu, max_swaps)
+        self.swap(m, gpu, max_swaps, false)
     }
 
-    fn swap(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {
+    /// `adapt` at a token boundary of decode. With every expert in place and a transfer queue, the swaps do not hold up
+    /// the next forward: the copies run beside it, and the incoming experts serve from the forward after it on
+    /// (`swap_join`). Until then they miss to the CPU, as before the swap. Else `adapt`.
+    pub fn adapt_beside(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {
+        self.ensure_available()?;
+        if self.mapped || self.profile.is_none() { return Ok(false); }
         anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
-        let result = self.swap_inner(m, gpu, max_swaps);
+        for c in &mut self.counts { *c *= KEEP; }
+        for c in &mut self.long { *c *= LONG_KEEP; }
+        self.swap(m, gpu, max_swaps, self.in_place && !self.indirect() && gpu.beside_overlaps())
+    }
+
+    fn swap(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, max_swaps: usize, beside: bool) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
+        let result = self.swap_inner(m, gpu, max_swaps, beside);
         if self.indirect() {
             return result.map_err(|err| self.quarantine(gpu, err.context("swapping resident experts")));
         }
         result
     }
 
-    fn swap_inner(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {
+    fn swap_inner(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, max_swaps: usize, beside: bool) -> anyhow::Result<bool> {
+        self.swap_join(gpu)?;
         let prev = self.residency_snapshot();
         let n = self.n_expert;
+        let mut incoming = Vec::new();
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
@@ -1366,6 +1388,12 @@ impl ExpertCache {
                     touched.push(oil);
                 }
                 self.pools[p].owner[slot] = None;
+                if beside {
+                    self.pools[p].owner[slot] = Some((nil, ne));
+                    incoming.push((nil, ne, slot));
+                    self.swaps += 1;
+                    continue;
+                }
                 match self.place(m, gpu, nil, ne, slot, false, Pages::Cold) {
                     Ok(()) => {
                         self.pools[p].owner[slot] = Some((nil, ne));
@@ -1410,7 +1438,58 @@ impl ExpertCache {
                 (None, None) => {}
             }
         }
+        if !incoming.is_empty() { self.place_beside(m, gpu, incoming)?; }
         Ok(self.residency_changed(&prev))
+    }
+
+    /// Copy the experts of `incoming` (layer, expert, slot) into their slots on the transfer queue, behind every op
+    /// queued so far: those may still read the experts the slots held, whose table entries are gone already.
+    fn place_beside(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, incoming: Vec<(usize, usize, usize)>) -> anyhow::Result<()> {
+        let mut bytes = 0;
+        let mut queue = || -> anyhow::Result<usize> {
+            let mut copies = Vec::with_capacity(3 * incoming.len());
+            for &(il, e, slot) in &incoming {
+                let lx = self.layers[il].as_ref().unwrap();
+                let at = self.pools[lx.pool].slot_addr(slot);
+                for (t, mat) in m.expert(il, e)?.into_iter().zip(&lx.mats) {
+                    debug_assert_eq!(t.data.len(), mat.bytes);
+                    copies.push((t.data, at + mat.off as u64));
+                    bytes += t.data.len() as u64;
+                }
+            }
+            gpu.side_waits(gpu.main_mark()?)?;
+            gpu.htod_side_many(&copies)?;
+            gpu.side_mark()
+        };
+        match queue() {
+            Ok(mark) => {
+                self.weight_htod_bytes += bytes;
+                self.pending = Some((incoming, mark));
+                Ok(())
+            }
+            Err(e) => {
+                // What the slots hold now is unknown: nobody owns them.
+                for (il, _, slot) in incoming { let p = self.layers[il].as_ref().unwrap().pool; self.pools[p].owner[slot] = None; }
+                Err(e.context("copying swapped experts beside the forward"))
+            }
+        }
+    }
+
+    /// The experts of the last `place_beside` enter their tables: every op queued after this waits for their copies on
+    /// the device. Anything that moves slots or reads the tables as complete calls it first.
+    pub fn swap_join(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        let Some((incoming, mark)) = self.pending.take() else { return Ok(()) };
+        gpu.main_waits(mark)?;
+        let prev = self.residency_snapshot();
+        let mut dirty = vec![false; self.layers.len()];
+        for (il, e, slot) in incoming {
+            self.layers[il].as_mut().unwrap().table[e] = slot as i32;
+            dirty[il] = true;
+        }
+        self.sync_dirty(gpu, &dirty)?;
+        // As `finish_cache_update`: a recorded graph holds the way of a layer whose experts were not all here.
+        if self.residency_changed(&prev) { gpu.graph_clear()?; }
+        Ok(())
     }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
@@ -2065,7 +2144,7 @@ pub(crate) mod tests {
         ExpertCache { pools, specs: vec![], margin: 0, full: (0, 0), layers: ls, n_expert: n, evict: None,
             counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
             recorded: false, swaps: 0, mapped: false, mapped_ranges: vec![], arena: true, addressing: ExpertAddressing::Contiguous, poisoned: false,
-            weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false }
+            weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false, pending: None }
     }
 
     /// What the device holds against the model: every slot has the bytes of the expert its owner names, every table points at
@@ -2207,7 +2286,7 @@ pub(crate) mod tests {
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, mapped_ranges: vec![], arena: false,
-            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false };
+            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false, pending: None };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push(Some((il, e)));
@@ -2242,7 +2321,7 @@ pub(crate) mod tests {
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, mapped_ranges: vec![], evict: None, arena: false,
-            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false,
+            addressing: ExpertAddressing::Contiguous, poisoned: false, weight_htod_bytes: 0, metadata_htod_bytes: 0, dtod_bytes: 0, last_resize: ResizeTelemetry::default(), in_place: false, pending: None,
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

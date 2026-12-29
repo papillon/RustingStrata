@@ -2882,9 +2882,11 @@ impl<'a> GpuModel<'a> {
         let mut cache = cache;
         // Last, so that every buffer of the load has its room first: the K/V caches of STRATA_KV_HOST take the same host
         // memory, at their full size.
-        if let Some(ca) = cache.as_ref().filter(|ca| !ca.mapped() && !ca.fully_resident()) {
-            let (bytes, all) = home_experts(m, &*gpu, (0..ca.layers_len()).filter(|&il| ca.layer(il).is_some()));
+        if let Some(ca) = cache.as_mut().filter(|ca| !ca.mapped() && !ca.fully_resident()) {
+            let held = || (0..ca.layers_len()).filter(|&il| ca.layer(il).is_some());
+            let (bytes, all) = home_experts(m, &*gpu, held());
             if bytes < all { crate::say!("arena: only {} of {} MB of experts fit in host memory the GPU copies from", bytes >> 20, all >> 20); }
+            if crate::expert_cache::experts_in_place(m, &*gpu, held()) { ca.set_in_place(); }
         }
         // Trimming the entire Windows process also discards resident arena
         // pages, including the host experts we are about to read.
@@ -7834,6 +7836,7 @@ impl<'a> GpuModel<'a> {
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            cache.swap_join(&*self.gpu)?;
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
@@ -7853,7 +7856,7 @@ impl<'a> GpuModel<'a> {
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
             if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
-                finish_cache_update(&*self.gpu, cache.adapt(self.m, &*self.gpu, self.adapt_swaps))?;
+                finish_cache_update(&*self.gpu, cache.adapt_beside(self.m, &*self.gpu, self.adapt_swaps))?;
             }
         }
         Ok(())
@@ -8120,10 +8123,14 @@ mod tests {
                 let third = ca.slot_bytes_total() / 3;
                 assert!(ca.resize(gm.m, &*gm.gpu, third).unwrap() && ca.resident_count() > 0 && !ca.fully_resident());
             }
-            let swaps = gm.cache.as_ref().unwrap().swaps;
+            // As after a load whose experts do not all fit in VRAM: with all of them in place, the swaps run beside the forwards.
+            let ca = gm.cache.as_mut().unwrap();
+            let beside = crate::expert_cache::experts_in_place(gm.m, &*gm.gpu, 0..3) && gm.gpu.beside_overlaps();
+            if beside { ca.set_in_place(); }
+            let swaps = ca.swaps;
             let mut out = gm.prefill(&prompt).unwrap();
             for t in 0..64 { out.extend(gm.step(t * t % 8).unwrap()); }
-            eprintln!("arena_keeps_every_bit: {} decode swaps", gm.cache.as_ref().unwrap().swaps - swaps);
+            eprintln!("arena_keeps_every_bit: {} decode swaps, beside the forwards: {beside}", gm.cache.as_ref().unwrap().swaps - swaps);
             assert!(out.iter().all(|v| v.is_finite()));
             out.iter().map(|v| v.to_bits()).collect()
         };
