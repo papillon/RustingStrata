@@ -376,7 +376,7 @@ rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
 rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
-- Text only: there is no vision; a request with images is refused.
+- Images: in `serve`, with a projector (`--mmproj`), see [VISION.md](VISION.md).
 - Tool calls: the template renders `tools`, earlier calls and `tool` messages as llama.cpp does; a reply's
   `[TOOL_CALLS]name[ARGS]{...}` goes out as OpenAI `tool_calls` (finish reason `tool_calls`), and a call that does not
   parse stays in `content` as the model wrote it. `tool_choice` `none` bans the call token; `required` makes the reply
