@@ -243,6 +243,8 @@ pub(crate) mod dev {
         /// by `restore`. While some are lent, a miss takes no free room.
         lent: Vec<(u32, usize, GpuTensor, u64, f32)>,
         lending: bool,
+        /// The arena could not take all its room back yet: some of what this process freed was still to come (`tier_grow`).
+        tier_short: bool,
         /// The first GPU's free bytes and heap usage when it was opened (`room_left`).
         free0: usize,
         used0: usize,
@@ -1819,16 +1821,17 @@ pub(crate) mod dev {
         }
         /// Bind portions at the range's end while the card has room for them beside `leave` bytes. The room is this
         /// process's count, which sees a free at once, and the kernel driver's, which sees it a moment later: where only
-        /// the second lacks it, it is waited for (`FREE_SETTLE` in all).
-        fn grow(&mut self, be: &dyn Backend, leave: usize) {
+        /// the second lacks it, `wait` waits for what this process freed itself (`Count::settled`).
+        fn grow(&mut self, be: &dyn Backend, leave: usize, wait: bool) {
             let r = self.range.clone();
             let (free0, used0, keep) = (self.free0, self.used0, self.keep);
             let (from, done) = crate::gpu_arena::grow_portions(
                 &*r,
-                be,
-                |b| b.mem_used().map_or(usize::MAX, |u| Dev::room_from_usage(free0, used0, u, keep)),
+                || be.mem_used().map_or(usize::MAX, |u| Dev::room_from_usage(free0, used0, u, keep)),
+                &crate::gpu_arena::Count { free: || be.free_now(), returning: || be.returning() },
                 leave,
                 keep,
+                wait,
             );
             if let Err(e) = done { crate::detail!("expert cache: the arena stays at {} MiB: {e:#}", r.bound() >> 20); }
             if r.bound() > from { self.give(r.addr() + from as u64, r.bound() - from); }
@@ -1867,7 +1870,7 @@ pub(crate) mod dev {
         let base = range.addr();
         let tier = std::sync::Arc::new(Mutex::new(SlotArena::new(range, 1 << 20, 0, 0)));
         assert!(tier_slot(&tier, unit, None).is_none(), "nothing is bound yet");
-        tier.lock().unwrap().grow(&*be, 0);
+        tier.lock().unwrap().grow(&*be, 0, false);
         let at = |i: u64| base + i * unit as u64;
         let mut slots: Vec<Option<Buf>> = (0..6).map(|_| tier_slot(&tier, unit, None)).collect();
         assert_eq!(slots.iter().map(|b| b.as_ref().unwrap().addr()).collect::<Vec<_>>(), (0..6).map(at).collect::<Vec<_>>());
@@ -1964,7 +1967,7 @@ pub(crate) mod dev {
             // What lies in a portion that goes, wholly or in part, is lost.
             move |from, to| gone.lock().unwrap().retain(|a, v| a + v.len() as u64 <= from || *a >= to));
         let mut a = SlotArena::new(be.portions(len, portion, false).unwrap().unwrap(), size, 0, keep);
-        a.grow(&*be, 0);
+        a.grow(&*be, 0, false);
         assert_eq!(a.free_bytes(), len, "the whole range is bound");
         tier_set(Some(std::sync::Arc::new(Mutex::new(a))));
         let mut d = Dev { free0: size, ..Default::default() };
@@ -2068,7 +2071,7 @@ pub(crate) mod dev {
         assert_eq!((d.room_left(), d.exs.len(), bound()), (0, n - 16, (n - 16) * unit));
         // The session ends, its rows go, and the arena is as large as before.
         d.forget_rows(&[7]);
-        d.tier_grow();
+        d.tier_grow(false);
         assert_eq!((bound(), d.room_left()), (n * unit, DECODE_ROOM));
         assert!(d.expert_fits(0, unit));
         // A prompt chunk's buffers: none leaves for them where the placement is settled, else four experts do, once.
@@ -2078,17 +2081,17 @@ pub(crate) mod dev {
         assert!(d.chunk_ensure(need, false, &mut |_| Some(())));
         assert_eq!(d.exs.len(), n - 20);
         let held = big_alloc(&*d.parts[0].be, need).unwrap();
-        d.tier_grow();
+        d.tier_grow(false);
         assert_eq!(bound(), (n - 20) * unit, "the buffers stay, and the arena does not take their room");
         assert!([0, 4 << 20].iter().all(|&n| d.chunk_ensure(n, false, &mut |_| panic!("nothing to settle"))));
         assert_eq!(d.exs.len(), n - 20);
         // With them gone the arena grows back, and not while a prompt borrows.
         drop(held);
         d.lending = true;
-        d.tier_grow();
+        d.tier_grow(false);
         assert_eq!(bound(), (n - 20) * unit);
         d.lending = false;
-        d.tier_grow();
+        d.tier_grow(false);
         assert_eq!(bound(), n * unit);
         drop(d);
         tier_set(None);
@@ -2150,10 +2153,10 @@ pub(crate) mod dev {
         assert!(grow(&mut d, 260).unwrap());
         assert_eq!((d.exs.len(), bound()), (n - 28, 3));
         let t = std::time::Instant::now();
-        d.tier_regrow();
+        d.tier_grow(false);
         assert!(bound() == 3 && t.elapsed() < crate::backend::FREE_SETTLE / 2, "no wait for the other program");
         OTHERS.set(0);
-        for _ in 0..2 { d.tier_regrow(); assert_eq!(bound(), 5); }
+        for _ in 0..2 { d.tier_grow(false); assert_eq!(bound(), 5); }
         assert!(d.expert_fits(0, unit));
         // Too little with the whole cache gone: the error's limit is what fits, and the experts' room comes back as far as it is there.
         let mut d = full();
@@ -2220,14 +2223,14 @@ pub(crate) mod dev {
         // the ones used last.
         let rows = big_alloc(&*d.parts[0].be, d.room_left() - DECODE_ROOM - 2 * portion - 4096).unwrap();
         // SAFETY: `data` outlives the restores.
-        assert_eq!(unsafe { d.restore(&[]) }, 3 * unit);
+        assert_eq!(unsafe { d.restore(&[], false) }, 3 * unit);
         assert!(!d.lending);
         assert_eq!(bound(), 5 * portion);
         assert_eq!(resident_checked(&d, &mem, &data, &[&rows]), [0, 2, 3, 4, 5, 6, 7]);
         // Without the rows the next restore binds the rest, and the fill takes it.
         drop(rows);
         let one = (data[1].as_ptr() as usize, unit, GgmlType::F32, 1, unit / 4, 1.0);
-        assert_eq!(unsafe { d.restore(&[one]) }, unit);
+        assert_eq!(unsafe { d.restore(&[one], false) }, unit);
         assert_eq!((bound(), d.tier_free(), d.parts[0].bytes), (8 * unit, 0, 8 * unit));
         assert_eq!(resident_checked(&d, &mem, &data, &[]).len(), 8);
         drop(d);
@@ -2310,7 +2313,7 @@ pub(crate) mod dev {
         let (free0, used0) = (be.mem_info().unwrap().0, be.mem_used().unwrap());
         if free0 < 1 << 30 { eprintln!("skipping: no room on the card"); return; }
         let arena = std::sync::Arc::new(Mutex::new(SlotArena::new(range.clone(), free0, used0, 0)));
-        arena.lock().unwrap().grow(&*be, 0);
+        arena.lock().unwrap().grow(&*be, 0, false);
         assert_eq!(range.bound(), n * unit);
         let bytes = |seed: usize| -> Vec<u8> { (0..unit).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 ^ seed as u8).collect() };
         let fill = |seed: usize| { let b = tier_slot(&arena, unit, None).expect("a free slot"); be.htod(&bytes(seed), &b, 0).unwrap(); b };
@@ -2324,7 +2327,7 @@ pub(crate) mod dev {
         let gone = arena.lock().unwrap().give_back(usize::MAX);
         assert_eq!((gone, range.bound()), (n * unit - 2 * PORTION, 2 * PORTION));
         for (i, b) in slots.iter().enumerate() { check(b, i); }
-        arena.lock().unwrap().grow(&*be, 0);
+        arena.lock().unwrap().grow(&*be, 0, false);
         assert_eq!(range.bound(), n * unit);
         for i in 40..n { slots.push(fill(i + 100)); }
         for (i, b) in slots.iter().enumerate() { check(b, if i < 40 { i } else { i + 100 }); }
@@ -2654,7 +2657,7 @@ pub(crate) mod dev {
             let range = be.portions(want, PORTION, false).unwrap_or_else(|e| { crate::detail!("expert cache: no address range: {e:#}"); None });
             let Some(range) = range else { return false };
             let mut a = SlotArena::new(range, self.free0, self.used0, keep);
-            a.grow(be, DECODE_ROOM);
+            a.grow(be, DECODE_ROOM, true);
             if a.free_bytes() < unit { return false; }
             crate::detail!("expert cache: an arena of {} MiB in portions of {} MiB, {} MiB bound, for slots of {} KiB", want >> 20, PORTION >> 20, a.free_bytes() >> 20, unit >> 10);
             let p = &mut self.parts[0];
@@ -2669,14 +2672,26 @@ pub(crate) mod dev {
         /// Give up to `want` bytes of free portions at the arena's end back to the driver (`SlotArena::give_back`).
         pub fn tier_give_back(&mut self, want: usize) -> usize { tier().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).give_back(want)) }
         /// Bind what the arena gave back again, as far as the card has room beside a decode step's buffers; nothing while a
-        /// prompt borrows, whose buffers take that room.
-        pub fn tier_grow(&mut self) {
+        /// prompt borrows, whose buffers take that room. Without `wait` it takes what is there; what this process freed and the
+        /// driver does not count yet comes with `tier_catch_up`.
+        pub fn tier_grow(&mut self, wait: bool) {
             if self.lending { return; }
-            if let (Some(t), Some(p)) = (tier(), self.parts.first()) { t.lock().unwrap_or_else(|e| e.into_inner()).grow(&*p.be, DECODE_ROOM); }
+            let (Some(t), Some(p)) = (tier(), self.parts.first()) else { return };
+            let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+            // Asked before: with nothing on its way the arena has all it can get now.
+            let more = p.be.returning() > 0;
+            t.grow(&*p.be, DECODE_ROOM, wait);
+            self.tier_short = more && t.range.bound() < t.range.len();
         }
-        /// `tier_grow` where the card has the room now, without a wait for memory that other programs still hold.
-        pub fn tier_regrow(&mut self) {
-            if tier().is_some() && self.lacks(DECODE_ROOM + self.tier_portion()) == (0, 0) { self.tier_grow(); }
+        /// Between two tokens: the room the driver has counted as free since the arena last grew.
+        pub fn tier_catch_up(&mut self) { if self.tier_short { self.tier_grow(false); } }
+        /// `slot_or_alloc`, once more with the room that has come since where the arena is full.
+        fn slot_or_grow(&mut self, n: usize) -> Option<Buf> {
+            slot_or_alloc(&*self.parts[0].be, n).ok().or_else(|| {
+                if !self.tier_short { return None; }
+                self.tier_grow(false);
+                slot_or_alloc(&*self.parts[0].be, n).ok()
+            })
         }
         /// A free slot of `n` bytes in the arena, the lowest.
         pub fn slot_alloc(&self, n: usize) -> Option<Buf> { tier_slot(&tier()?, n, None) }
@@ -2737,39 +2752,27 @@ pub(crate) mod dev {
         }
         /// Put the lent slots back (`lend`): each expert matrix is copied in again from host memory, into a free slot, with its last use and use count. Then `fill` (file address,
         /// bytes, type, rows, cols, scale of expert matrices, most wanted first) takes the budget's room that is left.
-        /// Returns the bytes copied in.
+        /// The driver counts the prompt's memory as free while the first ones are copied; `wait` waits for all of it before, so
+        /// that the same experts come back each time. Returns the bytes copied in.
         /// SAFETY: every file address (lent or in `fill`) must still be mapped: the caller lends only matrices of a
         /// model that restores, or drops the lent slots (`forget_lent`), before it unmaps its file.
-        pub unsafe fn restore(&mut self, fill: &[(usize, usize, GgmlType, usize, usize, f32)]) -> usize {
+        pub unsafe fn restore(&mut self, fill: &[(usize, usize, GgmlType, usize, usize, f32)], wait: bool) -> usize {
             self.reclaim();
             self.lending = false;
             if self.parts.is_empty() { self.lent.clear(); return 0; }
             let _ = self.parts[0].be.sync();
-            self.tier_grow();
+            self.tier_grow(wait);
             let mut lent = std::mem::take(&mut self.lent);
-            let lent_bytes: usize = lent.iter().map(|x| x.2.bytes()).sum();
-            let mut left = self.parts[0].budget.saturating_sub(self.parts[0].bytes + lent_bytes);
-            if tier().is_some() {
-                // The prompt's K/V rows may hold some of the room the arena had: the experts used last come back
-                // first, and the fill takes what is left after them.
-                lent.sort_by(|a, b| b.3.cmp(&a.3));
-                left = left.min(self.tier_free().saturating_sub(lent_bytes));
-            }
-            let mut more = vec![];
-            for &x in fill {
-                if x.1 > left { break; }
-                if self.ex.contains_key(&x.0) || lent.iter().any(|l| l.1 == x.0) { continue; }
-                left -= x.1;
-                more.push(x);
-            }
+            // The prompt's K/V rows may hold some of the room the arena had: the experts used last come back
+            // first, and the fill takes what is left after them.
+            if tier().is_some() { lent.sort_by(|a, b| b.3.cmp(&a.3)); }
             // SAFETY: the caller keeps the file mapped (above).
             let slice = |k: usize, n: usize| unsafe { std::slice::from_raw_parts(k as *const u8, n) };
-            let ms: Vec<&[u8]> = lent.iter().map(|x| slice(x.1, x.2.bytes())).chain(more.iter().map(|x| slice(x.0, x.1))).collect();
             let mut done = 0;
-            for (x, m) in lent.into_iter().zip(ms.iter()) {
-                let (i, k, t, now, uses) = x;
+            for (i, k, t, now, uses) in lent {
+                let m = slice(k, t.bytes());
                 // `lent_free` gave its slot back.
-                let Ok(b) = slot_or_alloc(&*self.parts[0].be, m.len()) else { continue };
+                let Some(b) = self.slot_or_grow(m.len()) else { continue };
                 let t = GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale);
                 if self.parts[0].be.htod(m, t.buf(), 0).is_err() { continue; }
                 let p = &mut self.parts[0];
@@ -2779,11 +2782,12 @@ pub(crate) mod dev {
                 self.exs.push((i, k, now, uses));
                 done += m.len();
             }
-            let n_lent = ms.len() - more.len();
-            for (x, m) in more.iter().zip(&ms[n_lent..]) {
-                let p = &self.parts[0];
-                let Ok(b) = slot_or_alloc(&*p.be, m.len()) else { break };
-                if p.be.htod(m, &b, 0).is_err() { break; }
+            for x in fill {
+                if self.parts[0].bytes + x.1 > self.parts[0].budget { break; }
+                if self.ex.contains_key(&x.0) { continue; }
+                let m = slice(x.0, x.1);
+                let Some(b) = self.slot_or_grow(m.len()) else { break };
+                if self.parts[0].be.htod(m, &b, 0).is_err() { break; }
                 let p = &mut self.parts[0];
                 p.ts.push(GpuTensor::new(x.2, x.3, x.4, b).with_scale(x.5));
                 p.bytes += m.len();
@@ -2907,7 +2911,7 @@ pub(crate) mod dev {
             if !self.lent.is_empty() { self.res_gen += 1; }
             self.lent.clear();
             self.lending = false;
-            self.tier_grow();
+            self.tier_grow(false);
         }
         /// Free the least recently used expert slots of GPU `d` (on the device route the least looked up, as its
         /// admission picks victims) until `bytes` are freed or none is left, for state
@@ -4841,11 +4845,12 @@ pub(crate) mod dev {
         /// What must leave the card for `need` more bytes: what this process's count lacks, and where it lacks nothing what
         /// the kernel driver's still does after the wait of `room_for`.
         fn short_of(&self, need: usize) -> usize {
-            let t = std::time::Instant::now();
             loop {
+                // Asked first, as in `Count::settled`.
+                let returning = self.parts[0].be.returning();
                 let (own, card) = self.lacks(need);
                 if own > 0 { return own; }
-                if card == 0 || t.elapsed() > crate::backend::FREE_SETTLE { return card; }
+                if card == 0 || returning < card { return card; }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }

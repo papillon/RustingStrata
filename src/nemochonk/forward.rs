@@ -1052,11 +1052,11 @@ impl<'a> NemoModel<'a> {
     pub fn reset(&mut self) {
         self.clear();
         // The experts get the room of the rows back; with `--fixed-experts` none would come, and the next context takes it.
-        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_grow(); }
+        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_grow(false); }
     }
 
     /// `reset` where another conversation follows at once (`park`): its rows take the room, and what they leave goes to
-    /// the experts with its next prompt (`tier_regrow`), without the wait of `tier_grow` for memory on its way back.
+    /// the experts with its next prompt.
     fn clear(&mut self) {
         self.flush_route();
         self.cap.clear();
@@ -2380,6 +2380,7 @@ impl<'a> NemoModel<'a> {
     /// states, the host caches and the draft state go back to those after `next`. Returns `keep`'s answer; the greedy
     /// token after the kept row is in `last_argmax`.
     fn verify_card(&mut self, next: u32, d: u32, keep: impl FnOnce(&Self, u32) -> bool) -> Result<bool> {
+        self.catch_up();
         let p = self.toks.len();
         self.window_ready(p + 2, 0)?;
         self.toks.extend_from_slice(&[next, d]);
@@ -2525,7 +2526,7 @@ impl<'a> NemoModel<'a> {
         self.prompt_end = (self.toks.len() + toks.len()).max(self.prompt_total);
         if self.toks.len() + toks.len() >= self.prompt_total { self.prompt_total = 0; }
         // Room that other programs gave back since the last prompt goes to the experts again.
-        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_regrow(); }
+        if !self.held && let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_grow(false); }
         // A server's next piece of the same prompt keeps the size found for the one before.
         if self.chunk_found.1 == self.prompt_end { limit = limit.min(self.chunk_found.0); }
         while done < toks.len() {
@@ -2660,10 +2661,14 @@ impl<'a> NemoModel<'a> {
         out
     }
 
+    /// The expert cache takes the room that came back since the last token (`Dev::tier_catch_up`).
+    fn catch_up(&self) { if let Some(d) = crate::deepseek::mat::dev::opened() { d.lock().unwrap().tier_catch_up(); } }
+
     fn forward_at(&mut self, toks: &[u32], want: bool) -> Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let (n, nt) = (self.cfg.n_embd, toks.len());
         let p0 = self.toks.len();
+        self.catch_up();
         self.toks.extend_from_slice(toks);
         let dump = self.dumping();
         // With the draft block on, the single- and few-token passes stay on the host (`mtp_verify` rolls them back
@@ -4518,7 +4523,7 @@ impl<'a> NemoModel<'a> {
             Some(a)
         };
         let places: Option<Vec<(u64, u64)>> = (0..2 * most).map(|_| Some((place(ub, &d)?, place(db, &d)?))).collect();
-        let back = |d: &mut dev::Dev| { unsafe { d.restore(&[]) }; };
+        let back = |d: &mut dev::Dev| { unsafe { d.restore(&[], false) }; };
         let Some(places) = places else { drop(spare); back(&mut d); return None };
         let end = d.tier_give_back(usize::MAX);
         // Per layer: the kept experts' slots, the others' places in the staging half of the layer, filled from the arena.
@@ -4622,7 +4627,7 @@ impl<'a> NemoModel<'a> {
         let _ = d.parts[0].be.sync();
         drop(spare);
         // SAFETY: the lent and the listed matrices are this model's, whose file stays mapped while it lives.
-        let mut n = unsafe { d.restore(&fill) };
+        let mut n = unsafe { d.restore(&fill, self.held) };
         // Experts of several sizes leave gaps that some no longer fit in. A settled placement is then packed anew: all of it
         // out of the arena and in again, one after the other.
         if self.held {
@@ -4631,7 +4636,7 @@ impl<'a> NemoModel<'a> {
             if ms.iter().any(|m| !d.resident(m)) {
                 d.lend(&ms);
                 d.lent_free();
-                n += unsafe { d.restore(&fill) };
+                n += unsafe { d.restore(&fill, self.held) };
             }
         }
         drop(d);

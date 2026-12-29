@@ -85,7 +85,7 @@ impl Dev {
         if done.is_err() {
             for (r, &had) in rows.iter().zip(&had) { let _ = self.ranges[&r.0].unbind_from(had); }
             self.parts[0].budget = budget;
-            self.tier_grow();
+            self.tier_grow(false);
         }
         for (key, ..) in rows {
             let r = &self.ranges[key];
@@ -136,14 +136,10 @@ impl Dev {
         Ok(())
     }
     /// The bytes the card has for `need` more: this process's count, which sees a free at once, and the kernel
-    /// driver's, which sees it a moment later and is waited for where only it lacks them (as `SlotArena::grow`).
+    /// driver's, which sees it a moment later and is waited for where only it lacks them (`settled_room`).
     pub(super) fn room_for(&self, need: usize) -> usize {
-        let (own, t) = (self.room_left(), std::time::Instant::now());
-        loop {
-            let room = self.parts[0].be.free_now().map_or(own, |f| own.min(f.saturating_sub(self.room_kept())));
-            if room >= need || own < need || t.elapsed() > crate::backend::FREE_SETTLE { return room; }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        let be = &self.parts[0].be;
+        crate::gpu_arena::settled_room(need, self.room_left(), self.room_kept(), &crate::gpu_arena::Count { free: || be.free_now(), returning: || be.returning() })
     }
     /// The VRAM the address ranges of `rows` take on (`rows_ensure`).
     pub fn rows_growth(&self, rows: &[RowsAt]) -> usize {
