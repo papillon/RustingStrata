@@ -1177,6 +1177,20 @@ fn a_parked_conversation_goes_on_as_if_never_replaced() {
         let busy = |m: &mut NemoModel| { m.prefill(&other).unwrap(); m.step(7).unwrap(); m.step(8).unwrap(); };
         let parked = run(&mut m, &mut |m| { let p = m.park(); assert!(p.bytes() > 0 && m.toks.is_empty()); busy(m); m.unpark(p); });
         for (i, (a, b)) in parked.iter().zip(&plain).enumerate() { close(&format!("mtp {mtp}, {n} tokens, logits {i} after unpark"), a, b); }
+        // Parked with drafts that are still being checked, or with the next step begun ahead of its token: neither is part of it.
+        m.reset();
+        m.prefill(&prompt).unwrap();
+        m.step(3).unwrap();
+        if mtp {
+            m.draft(4);
+            let most = m.most_drafts();
+            m.verify_all(4, &[9, 70, 28][..most], None, &mut || ()).unwrap();
+        } else { m.step_best(4, Some(0.0), true).unwrap(); }
+        let p = m.park();
+        assert_eq!(p.toks.len(), n + 2);
+        busy(&mut m);
+        m.unpark(p);
+        for (i, (a, b)) in [m.prefill(&cont).unwrap(), step(&mut m, 11)].iter().zip(&plain[1..]).enumerate() { close(&format!("mtp {mtp}, {n} tokens, logits {i} after a reply cut off"), a, b); }
         // A checkpoint after the prompt, tokens past it, parked; then a fork there, and the parked one itself.
         let ck = |m: &mut NemoModel| { m.reset(); m.prefill(&prompt).unwrap(); m.step(3).unwrap(); let mut c = m.checkpoint(); for t in 20..30 { m.step(t).unwrap(); } let p = m.park(); c.rows_to_host(); (c, p) };
         let (c, p) = ck(&mut m);
