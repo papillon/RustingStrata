@@ -288,7 +288,7 @@ impl<'a> NemoModel<'a> {
             rt.sync_tables(&d).expect("nemochonk: expert tables");
             let seq = rt.begin_step(&d, 1);
             let (xr, xs) = nd.router_input();
-            let router = |step: usize| if step == 0 { rt.route_gemvs(&d, gate_inp, lat_down, xr, xs) }
+            let router = |step: usize| if step == 0 { rt.layer_begins(&d, m, seq).and_then(|()| rt.route_gemvs(&d, gate_inp, lat_down, xr, xs)) }
                 else { rt.route(&d, m, h.bias.addr(), cfg.weights_scale, seq) };
             let src = nd.head_in(&d, h, &mt.eh_proj, ms, &embs, &mt.hs, Some(&router), dims, cfg.eps, cfg.norm_eps, kv).expect("nemochonk: MTP head input on the card");
             d.idx_attn_card(keys.0, keys.1, done, rows, &src, nd.q.addr(), nd.att.addr(), dims.nh, hd, dims.ih, id, dims.top).expect("nemochonk: MTP head attention on the card");

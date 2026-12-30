@@ -15,7 +15,8 @@ use crate::backend::{Buf, LOGITS_NEAR};
 use crate::deepseek::mat::{Mat, dev::{Dev, DeferredCopy, TierVictims}};
 use crate::quant::GgmlType;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use super::crew::Crew;
 
 /// The missed experts a step from which a layer admits: fewer are done on the CPU before the card needs their sum.
 const ADMIT_FROM: usize = 4;
@@ -32,7 +33,7 @@ const IDS: usize = 32;
 const MAX_ROWS: usize = super::dev::ROWS;
 
 #[derive(Clone, Copy)]
-struct Layout { k: usize, nl: usize, h: usize, y: usize, stride: usize, abort: usize, step: usize, list: usize, words: usize }
+struct Layout { k: usize, nl: usize, h: usize, y: usize, stride: usize, abort: usize, step: usize, list: usize, signal: usize, words: usize }
 
 /// Words of the step's own block in the mailbox (`Layout::step`), flags on cache lines of their own: the step's number once every layer's
 /// experts are done (`PICKS`), and once its best logits are (`LOGITS`), at `TOP` as `Backend::logits_near` leaves them.
@@ -63,7 +64,9 @@ impl Layout {
         let stride = (y + MAX_ROWS * nl).next_multiple_of(4);
         let step = (layers * stride + 4).next_multiple_of(16);
         let list = step + (EMB + n).next_multiple_of(16);
-        Layout { k, nl, h, y, stride, abort: layers * stride, step, list, words: list + 2 * 8 * LIST }
+        // The card's word for the begin of a layer (`layer_begins`), on a line of its own.
+        let signal = (list + 2 * 8 * LIST).next_multiple_of(16);
+        Layout { k, nl, h, y, stride, abort: layers * stride, step, list, signal, words: signal + 16 }
     }
 }
 
@@ -281,10 +284,10 @@ impl DevRoute {
         let tk = token.clone();
         // The worker runs in a pool of its own, so the single dispatch of `cpu_picks_rows` starts on it at once and it takes part
         // in it (as the Qwen4 `cpu_worker` does).
-        let pool = crate::cpu_worker::worker_pool("strata-nemochonk-experts", pin).ok()?;
-        let thread = std::thread::Builder::new().name("strata-nemochonk-experts".into()).spawn(move || pool.install(move || {
+        let pool = crate::cpu_worker::l3_pool("strata-nemochonk-experts", pin).ok()?;
+        let thread = std::thread::Builder::new().name("strata-nemochonk-experts".into()).spawn(move || super::crew::with(&pool, move |crew| {
             let abort = (host_ptr + 4 * lay.abort) as *mut u32;
-            let run = std::panic::AssertUnwindSafe(|| worker_loop(&ex, lay, host_ptr, rx, &st, &bn, &tk));
+            let run = std::panic::AssertUnwindSafe(|| worker_loop(&ex, lay, host_ptr, rx, &st, &bn, &tk, crew));
             if std::panic::catch_unwind(run).is_err() {
                 // SAFETY: `mbox` lives in the model that owns the route, whose drop joins this thread.
                 unsafe { abort.write_volatile(1) };
@@ -401,6 +404,13 @@ impl DevRoute {
         let be = &*d.parts.first()?.be;
         for (at, n) in next.iter().filter_map(|m| d.mat_ptr(m)) { be.prefetch(at, n, self.sink.addr()).ok()?; }
         Some(())
+    }
+
+    /// Queue the word that layer `m` begins, for the worker to wake its threads some 40 us before its request: beside the layer's first
+    /// kernels, in their batch.
+    pub(super) fn layer_begins(&self, d: &Dev, m: usize, seq: u32) -> Option<()> {
+        if !self.reports(d) { return Some(()); }
+        d.parts.first()?.be.nemo_report(self.mbox.addr(), self.layout.signal, 0, 0, 0, seq << 6 | m as u32 & 63).ok()
     }
 
     /// Whether the card can tell the host how far a step is (`report`).
@@ -796,6 +806,8 @@ struct WorkerScratch {
     ready: [std::sync::atomic::AtomicBool; MAX_PICKS],
     down_next: [std::sync::atomic::AtomicUsize; MAX_PICKS],
     done_down: std::sync::atomic::AtomicUsize,
+    /// The worker's threads; none: those of the pool this runs in.
+    crew: Option<Arc<Crew>>,
 }
 
 /// Most CPU picks of one layer: `DevRoute::can` limits `n_used` to 32.
@@ -813,6 +825,7 @@ impl WorkerScratch {
             ready: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
             down_next: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             done_down: std::sync::atomic::AtomicUsize::new(0),
+            crew: None,
         }
     }
 }
@@ -826,13 +839,17 @@ pub fn answer_late(n: u32) { LATE.store(n, Ordering::Relaxed); }
 /// the request in one pooled dispatch (an expert both rows routed to is read once for them), writes the rows' weighted
 /// sums to the mailbox and raises DONE with the step's sequence number. Layers are answered in model order; a newer
 /// step skips the rest of the old one. It also gives up a step that has waited too long for its token (`TokenWait`).
-fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mpsc::Receiver<u32>, stop: &AtomicBool, busy: &AtomicU64, token: &TokenWait) {
+fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mpsc::Receiver<u32>, stop: &AtomicBool, busy: &AtomicU64, token: &TokenWait, crew: Arc<Crew>) {
     let l = exps.len();
     let at = |m: usize, o: usize| host_ptr + 4 * (m * lay.stride + o);
     let req = |m: usize, seq: u32| unsafe { (at(m, REQ) as *const u32).read_volatile() } == seq;
     let mut seq = match rx.recv() { Ok(s) => s, Err(_) => return };
     let mut next = 0usize;
+    // SAFETY: a word of the mailbox, as the layers' above.
+    let signal = || unsafe { ((host_ptr + 4 * lay.signal) as *const u32).read_volatile() };
+    let mut begun = signal();
     let mut sc = WorkerScratch::new();
+    sc.crew = Some(crew.clone());
     // When the last request or token came: between answers of a server that is minutes ago.
     let mut last = std::time::Instant::now();
     loop {
@@ -874,6 +891,8 @@ fn worker_loop(exps: &[Vec<(HMat, HMat)>], lay: Layout, host_ptr: usize, rx: mps
             }
             if stop.load(Ordering::Relaxed) { return; }
             if (next..l).any(|sl| req(sl, seq)) { woke = true; break; }
+            let s = signal();
+            if s != begun { begun = s; crew.wake(); }
             std::hint::spin_loop();
         }
         if woke { continue; }
@@ -1017,7 +1036,11 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
     let (left, ready, down_next, done_down) = (&sc.left, &sc.ready, &sc.down_next, &sc.done_down);
     let next_up = std::sync::atomic::AtomicUsize::new(0);
     let total_down = ue_cnt * da;
-    crate::cpu_moe::on_pool(|| {
+    let crew = sc.crew.clone();
+    // A thread of the crew without work keeps its core for the few us until the others are through: given away, another program has it for a
+    // time slice of ms, and the answer waits for the thread.
+    let stays = if crew.is_some() { 1 << 14 } else { 64 };
+    let work = || {
         let xq_base = xqp as *const crate::cpu_moe::Q8K;
         let mut spins = 0u32;
         loop {
@@ -1091,9 +1114,10 @@ fn cpu_picks_rows(exps: &[Vec<(HMat, HMat)>], m: usize, ids: &[usize], rows: &[u
             if got { spins = 0; continue; }
             if done_down.load(Relaxed) >= total_down { break; }
             spins += 1;
-            if spins < 64 { std::hint::spin_loop(); } else { std::thread::yield_now(); }
+            if spins < stays { std::hint::spin_loop(); } else { std::thread::yield_now(); }
         }
-    });
+    };
+    match &crew { Some(c) => c.run(&work), None => crate::cpu_moe::on_pool(work) }
     for p in 0..np {
         let row = rows[p];
         let pos = pos_of[p];

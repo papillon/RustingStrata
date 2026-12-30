@@ -294,7 +294,7 @@ impl NemoModel<'_> {
             // request as early as without. Attention has no steps to spare past its projections; there they run beside the shared
             // expert.
             let beside = |d: &Dev, step: usize| match step {
-                0 => rt.route_gemvs(d, gate_inp, lat_down, xr, xs),
+                0 => rt.layer_begins(d, m, seq).and_then(|()| rt.route_gemvs(d, gate_inp, lat_down, xr, xs)),
                 1 => rt.route(d, m, bias, cfg.weights_scale, seq).and_then(|()| rt.experts(d, m, 0, RELU_CLAMP)),
                 _ => rt.experts(d, m, step - 1, RELU_CLAMP),
             };

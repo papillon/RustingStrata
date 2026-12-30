@@ -689,6 +689,31 @@ pub(crate) fn worker_pool(name: &'static str, pin: bool) -> anyhow::Result<rayon
         .build()?)
 }
 
+/// `worker_pool` for work that stays in the caches: where the machine has several L3s and `--threads` allows it, the threads are the cores of
+/// one (`l3_cores`). The host thread then finds a core at another L3 by itself.
+pub(crate) fn l3_pool(name: &'static str, pin: bool) -> anyhow::Result<rayon::ThreadPool> {
+    let Some(cores) = l3_cores().filter(|c| c.len() <= rayon::current_num_threads()) else { return worker_pool(name, pin) };
+    Ok(rayon::ThreadPoolBuilder::new().num_threads(cores.len())
+        .thread_name(move |i| format!("{name}-{i}"))
+        .start_handler(move |i| pin_to(cores[i]))
+        .build()?)
+}
+
+/// The physical cores of one L3 when the machine has several and one of them has 8 cores or more: the group whose cores the firmware ranks
+/// highest (`amd_pstate_prefcore_ranking`). On a Ryzen 9 5950X 8 threads at one L3 compute NemoChonk's CPU experts as fast as 15 at both,
+/// with half the CPU time, and 10 % faster than 8 spread over both: inputs, counters and sums stay in one cache.
+fn l3_cores() -> Option<Vec<usize>> {
+    if !cfg!(target_os = "linux") { return None; }
+    let at = |c: usize, f: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/{f}")).ok();
+    let mut groups: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for c in (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)) {
+        groups.entry(at(c, "cache/index3/shared_cpu_list")?).or_default().push(c);
+    }
+    let rank = |v: &Vec<usize>| v.iter().filter_map(|&c| at(c, "cpufreq/amd_pstate_prefcore_ranking")?.trim().parse::<usize>().ok()).sum::<usize>();
+    if groups.len() < 2 { return None; }
+    groups.into_values().filter(|v| v.len() >= 8).max_by_key(|v| (rank(v), std::cmp::Reverse(v[0])))
+}
+
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
         .trim().split([',', '-']).next()?.parse().ok()

@@ -6,6 +6,7 @@
 //! The forward mirrors llama.cpp PR #35028 `src/models/nemochonk.cpp`: on the CPU for a prompt chunk (`forward.rs`), and for
 //! one decode token on the GPU with the streams, the recurrent and attention layers resident (`dev.rs`).
 pub mod chat;
+mod crew;
 mod dev;
 mod drafting;
 pub mod forward;
