@@ -895,20 +895,26 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut alive = std::time::Instant::now();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
         let d0 = m.drafts();
-        let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
-            Part::Think => {
-                reasoning += s;
-                !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
-            }
-            // held back until the reply ends: the calls go out parsed
-            Part::Call => {
-                if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
-                !q.stream || crate::serve::held(c, &mut alive)
-            }
-            Part::Text => {
-                let t = hold.push(s);
-                (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
-            }
+        // The client hung up: a write failed.
+        let mut gone = false;
+        let (out, stopped, full) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| {
+            let sent = match p {
+                Part::Think => {
+                    reasoning += s;
+                    !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
+                }
+                // held back until the reply ends: the calls go out parsed
+                Part::Call => {
+                    if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
+                    !q.stream || crate::serve::held(c, &mut alive)
+                }
+                Part::Text => {
+                    let t = hold.push(s);
+                    !q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }
+                }
+            };
+            gone |= !sent;
+            sent && !hold.stopped
         });
         if let Some(e) = full { crate::say!("request: the reply ends at {} tokens of context: {e:#}", m.toks.len()); }
         let (calls, mut done) = reply_calls(&bodies, q, stopped || hold.stopped);
@@ -919,6 +925,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             if hold.stopped { done = "stop"; }
         }
         tail += hold.rest();
+        if gone { done = "cut"; }
         {
             let mut t = talks();
             t.now.len = m.toks.len();
