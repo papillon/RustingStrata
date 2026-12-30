@@ -149,6 +149,7 @@ cooperative matrices. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
 STRATA_NEMO_FAST=1 rustingstrata bench --backend cuda --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
 STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
 ```
+- Where the processor has several L3 caches and `--threads` is at least the cores of one (8 or more), the decode threads of the CPU experts are those cores, always pinned, and the card wakes them when a layer begins.
 
 ## Quality checks
 
