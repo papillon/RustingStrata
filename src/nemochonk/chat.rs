@@ -813,19 +813,16 @@ fn thin(have: &[(usize, u64)], n: usize, req: u64) -> Vec<bool> {
     keep
 }
 
-/// Where `serve` takes checkpoints in a prompt `ids` it reads from `keep` on, as llama.cpp places them: at the start
-/// of the last user or tool message, 4 tokens before the end (that much of a prompt's tail can change in the next
-/// request: the logits then come from 4 tokens), and at its end. Unlike there, a piece of a few tokens runs on the host
-/// path here, at several decode tokens' time, so a split needs `CKPT_MIN_PIECE` tokens on both sides, and the one
-/// before the end, which leaves 4 tokens for the host path, only pays
-/// when it saves reading `CKPT_MIN_STEP` tokens again (the template does not change a turn's tail: the next turn
-/// extends `[/INST]` or `[/TOOL_RESULTS]`, which the checkpoint at the end covers).
+/// Where `serve` takes checkpoints in a prompt `ids` it reads from `keep` on: at the start of the last user message, as
+/// llama.cpp does, and at its end. A tool result is no user message, so the results of several calls are read in one
+/// piece. llama.cpp's checkpoint 4 tokens before the end is left out: the one at the end keeps the logits, the template
+/// does not change a turn's tail (the next turn extends `[/INST]` or `[/TOOL_RESULTS]`), and the last tokens alone would
+/// run on the host path, at several decode tokens' time. For the same reason a split needs `CKPT_MIN_PIECE` tokens on
+/// both sides.
 fn ckpt_points(tok: &Tokenizer, ids: &[u32], keep: usize) -> Vec<usize> {
-    let starts = ["[INST]", "[TOOL_RESULTS]"].map(|t| tok.token_id(t));
-    let mut at = keep;
+    let user = tok.token_id("[INST]");
     let mut p = vec![];
-    if let Some(u) = ids.iter().rposition(|t| starts.contains(&Some(*t))) && u >= at + CKPT_MIN_PIECE && u + CKPT_MIN_PIECE <= ids.len() { p.push(u); at = u; }
-    if let Some(e) = ids.len().checked_sub(4) && e >= at + CKPT_MIN_STEP { p.push(e); }
+    if let Some(u) = ids.iter().rposition(|t| Some(*t) == user) && u >= keep + CKPT_MIN_PIECE && u + CKPT_MIN_PIECE <= ids.len() { p.push(u); }
     if ids.len() > keep { p.push(ids.len()); }
     p
 }
@@ -1000,6 +997,28 @@ mod tests {
         assert_eq!(thin(&[(100, 1), (s + 50, 1), (s + 60, 1)], 3 * s, 3), [true, false, true]);
         assert_eq!(thin(&[(5, 1), (6, 1)], 7, 2), [true, true]);
         assert!(thin(&[], 7, 2).is_empty());
+    }
+
+    #[test]
+    fn prompts_split_at_the_last_user_message_only() {
+        let tok = tekken();
+        let id = |t: &str| tok.token_id(t).unwrap();
+        let text = |n: usize| vec![tok.encode("a").unwrap()[0]; n];
+        let result = |n: usize| [vec![id("[TOOL_RESULTS]")], text(n), vec![id("[/TOOL_RESULTS]")]].concat();
+        // A new conversation stops where its first message begins, the end of the system prompt.
+        let mut ids = [text(100), vec![id("[INST]")], text(200), vec![id("[/INST]")]].concat();
+        assert_eq!(ckpt_points(&tok, &ids, 0), [100, ids.len()]);
+        // Several tool results are one piece, however long, also when the reply before them is read again.
+        let keep = ids.len();
+        ids.extend([text(100), result(3000), result(9000), result(80)].concat());
+        assert_eq!(ckpt_points(&tok, &ids, keep), [ids.len()]);
+        // A user message after a reply that is read again; too short a piece on either side is not split off.
+        let keep = ids.len();
+        ids.extend([text(100), vec![id("[INST]")], text(100)].concat());
+        assert_eq!(ckpt_points(&tok, &ids, keep), [keep + 100, ids.len()]);
+        assert_eq!(ckpt_points(&tok, &ids, keep + 50), [ids.len()]);
+        assert_eq!(ckpt_points(&tok, &ids[..keep + 110], keep), [keep + 110]);
+        assert!(ckpt_points(&tok, &ids, ids.len()).is_empty());
     }
 
     // The strings below come from rendering the GGUF's `tokenizer.chat_template` with jinja2
