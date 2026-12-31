@@ -2419,6 +2419,49 @@ impl<'a> NemoModel<'a> {
         last.map(|_| hidden.iter().map(|h| self.head_logits(h)).collect())
     }
 
+    /// Quality suite: the conversations of a request file (Basalt's `make_req.py`) read as prompts, and for each asked position the
+    /// log-probabilities at the asked ids, what is left of 1 beside them and the likeliest token (`score.py`'s test.bin).
+    #[doc(hidden)]
+    pub fn project(&mut self, req: &std::path::Path, out: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        let raw = std::fs::read(req)?;
+        let mut it = raw.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+        let mut next = || it.next().ok_or_else(|| anyhow::anyhow!("request file ends early"));
+        let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+        let (t0, n, mut read, mut head) = (std::time::Instant::now(), next()?, 0f64, 0f64);
+        let (mut tokens, mut scored) = (0, 0);
+        for c in 0..n {
+            let toks = (0..next()?).map(|_| Ok(next()? as u32)).collect::<Result<Vec<u32>>>()?;
+            let rows = (0..next()?).map(|_| { let (at, k) = (next()? as usize, next()?); Ok((at, (0..k).map(|_| Ok(next()? as usize)).collect::<Result<Vec<_>>>()?)) }).collect::<Result<Vec<_>>>()?;
+            let t = std::time::Instant::now();
+            self.reset();
+            self.all = Some(vec![]);
+            let last = self.prefill(&toks);
+            let hidden = self.all.take().unwrap_or_default();
+            last?;
+            anyhow::ensure!(hidden.len() == toks.len(), "conversation {c}: {} of {} tokens ran on the card", hidden.len(), toks.len());
+            read += t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            for rows in rows.chunks(64) {
+                let xs: Vec<&[f32]> = rows.iter().map(|r| &hidden[r.0][..]).collect();
+                let y = crate::deepseek::mat::matvec_rows(&self.out_w, &xs);
+                let lines: Vec<Vec<u8>> = y.par_chunks_exact(self.out_w.rows).zip(rows).map(|(l, (_, ids))| {
+                    let top = crate::ops::argmax(l);
+                    let m = l[top] as f64;
+                    let lse = m + l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+                    let lp: Vec<f64> = ids.iter().map(|&i| l[i] as f64 - lse).collect();
+                    let left = (1.0 - lp.iter().map(|p| p.exp()).sum::<f64>()).max(0.0);
+                    lp.iter().chain([&left]).flat_map(|&v| (v as f32).to_le_bytes()).chain((top as i32).to_le_bytes()).collect()
+                }).collect();
+                for l in lines { w.write_all(&l)?; }
+            }
+            head += t.elapsed().as_secs_f64();
+            (tokens, scored) = (tokens + toks.len(), scored + rows.len());
+            if c % 20 == 19 || c + 1 == n { eprintln!("project: {} of {n} conversations, {tokens} tokens, {scored} rows, {:.0} s (prompts {read:.0}, head {head:.0})", c + 1, t0.elapsed().as_secs_f64()); }
+        }
+        Ok(w.flush()?)
+    }
+
     /// The counts of the chunk that starts, for `way_end`.
     fn way_begin(&self, nt: usize, p0: usize) {
         if !self.homed { return; }

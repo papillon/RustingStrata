@@ -3575,6 +3575,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if arch == rusting_strata::kolibri::ARCH { score_tokenwise!(rusting_strata::kolibri::chat, rusting_strata::kolibri::forward::KolibriModel) }
             if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
+            if arch == rusting_strata::nemochonk::ARCH && let Some((req, out)) = std::env::var("STRATA_NEMO_PROJECT").ok().as_deref().and_then(|v| v.split_once(',')) {
+                engine.prepare_own_kv(false)?;
+                engine.ds_env()?;
+                engine.own_reserve(&g);
+                rusting_strata::nemochonk::chat::gpu_defaults();
+                return rusting_strata::nemochonk::forward::NemoModel::new(&g)?.project(req.as_ref(), out.as_ref());
+            }
             if arch == rusting_strata::nemochonk::ARCH { score_tokenwise!(rusting_strata::nemochonk::chat, rusting_strata::nemochonk::forward::NemoModel) }
             if rusting_strata::inkling2::is_arch(arch) { score_tokenwise!(rusting_strata::inkling2::chat, rusting_strata::inkling2::forward::Inkling2Model) }
             if arch == rusting_strata::muse_glimmer::ARCH { score_tokenwise!(rusting_strata::muse_glimmer, rusting_strata::muse_glimmer::forward::MuseModel) }
