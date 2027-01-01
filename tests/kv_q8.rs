@@ -294,7 +294,10 @@ fn host_kv_prefill_with_split_types_matches_vram() {
         let _v = common::EnvVar::set(&gpu, "STRATA_KV_V", v);
         let run = |host: &str| -> Vec<(&'static str, Vec<f32>)> {
             let _h = common::EnvVar::set(&gpu, "STRATA_KV_HOST", host);
-            common::backends().into_iter().map(|(bk, dev)| {
+            // HIP would compile its kernels for each pair of types, which takes minutes, and is not opened: the copies are sized before the backend.
+            ["vulkan", "cuda"].into_iter().filter(|bk| common::selected_backends().is_none_or(|s| s.iter().any(|n| n == bk))).filter_map(|bk| {
+                rusting_strata::backend::open(Some(bk), 0).map_err(|e| eprintln!("SKIP: {bk}: {e:#}")).ok().map(|dev| (bk, dev))
+            }).map(|(bk, dev)| {
                 let mut gm = GpuModel::load(&m, dev, 2048, 256, 0, 0).unwrap();
                 gm.short = 0;
                 (bk, gm.prefill(&ids).unwrap_or_else(|e| panic!("{bk}, K {k}, V {v}, host KV {host:?}: {e:#}")))

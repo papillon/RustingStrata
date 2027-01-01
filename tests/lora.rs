@@ -1,5 +1,6 @@
 //! LoRA adapters beside the weights (`GpuTensor::adapter`): every product function of every backend against the same product without the
 //! adapter plus B (A x) from the CPU, and what cannot add the step says so.
+use rayon::prelude::*;
 use rusting_strata::backend::{Adapter, BATCHED, Backend, Buf, Factors, GpuTensor, SAME_X};
 use rusting_strata::cpu_worker::TMAX;
 use rusting_strata::quant::GgmlType;
@@ -57,18 +58,18 @@ fn sevens(g: &dyn Backend, nt: usize, ys: usize) -> Buf { up(g, &vec![7f32; nt *
 /// `got` (with the adapter) is `plain` (without) plus `by` times B (A x), and the floats between the rows are untouched.
 #[allow(clippy::too_many_arguments)]
 fn check(what: &str, by: f32, f: &Factors, rows: usize, x: &[f32], xs: usize, cols: usize, got: &[f32], plain: &[f32], ys: usize) {
-    let nt = got.len() / ys;
-    let (mut most, mut err) = (0f32, 0f32);
-    for t in 0..nt {
-        let mut want = vec![0f32; rows];
+    // The tokens in parallel: each is far too little work for the threads `Factors::add` would wake for it.
+    let (most, err) = (0..got.len() / ys).into_par_iter().map(|t| {
+        let (mut want, mut most, mut err) = (vec![0f32; rows], 0f32, 0f32);
         f.add(&x[t * xs..t * xs + cols], &mut want);
-        for w in &mut want { *w *= by; }
         for r in 0..rows {
-            let d = got[t * ys + r] - plain[t * ys + r];
-            (most, err) = (most.max(want[r].abs()), err.max((d - want[r]).abs()));
+            let (w, d) = (by * want[r], got[t * ys + r] - plain[t * ys + r]);
+            (most, err) = (most.max(w.abs()), err.max((d - w).abs()));
+            assert!(d.is_finite(), "{what}: token {t}, row {r}");
         }
         assert!(got[t * ys + rows..(t + 1) * ys].iter().all(|v| *v == 7.0), "{what}: token {t} wrote past its row");
-    }
+        (most, err)
+    }).reduce(|| (0.0, 0.0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
     assert!(most > 0.05 && err < 4e-3 * most, "{what}: off by {err:.2e}, the step is up to {most:.2e}");
 }
 

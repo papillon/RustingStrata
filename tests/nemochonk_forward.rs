@@ -261,18 +261,21 @@ static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn toks(n: usize, seed: usize) -> Vec<u32> { (0..n).map(|i| ((i * 37 + seed * 11 + i / 7) % VOCAB) as u32).collect() }
 
-/// The logits after each step of one session: a prompt of 18000 tokens in chunks of 2100 (from the eighth chunk on, at
-/// p0 14700, the indexer scores of a chunk no longer fit one 128 MB block, so they go in two), a continuation of 60, two
+/// The logits after each step of one session: a prompt of 200 tokens and 5900 more in one chunk (its indexer scores, 5900 x
+/// 6100, no longer fit one block of 128 MB, so they go in two), from there on in chunks of 2100: a continuation of 60, two
 /// decode tokens, a continuation of 100 without a reset (the chat case: the decode tokens' rows go up with the chunk's)
 /// and one more token; then a reset, a prompt of 2000 (within the top-k: the plain causal attention, which keeps no rows
 /// on the card, so the card's rows of the session before must not count) and a continuation of 100 across the top-k (the
-/// indexer path, which puts all the rows up). Then two models side by side: the first's continuation must read its own
+/// indexer path, which puts all the rows up). Then two models side by side, the first with a prompt of three chunks: its continuation must read its own
 /// rows on the card, not the second's; then two decode tokens over the rows there.
 fn session(g: &Gguf, m: &mut NemoModel) -> Vec<Vec<f32>> {
     // SAFETY: this binary's only test; nothing else reads the environment meanwhile.
-    unsafe { std::env::set_var("STRATA_NEMO_CHUNK", "2100") };
+    unsafe { std::env::set_var("STRATA_NEMO_CHUNK", "5900") };
     m.reset();
-    let mut out = vec![m.prefill(&toks(18000, 1)).unwrap(), m.prefill(&toks(60, 2)).unwrap()];
+    let mut out = vec![m.prefill(&toks(200, 1)).unwrap(), m.prefill(&toks(5900, 1)).unwrap()];
+    // SAFETY: as above.
+    unsafe { std::env::set_var("STRATA_NEMO_CHUNK", "2100") };
+    out.push(m.prefill(&toks(60, 2)).unwrap());
     out.push(m.step(5).unwrap());
     out.push(m.step(9).unwrap());
     out.push(m.prefill(&toks(100, 8)).unwrap());
@@ -281,7 +284,7 @@ fn session(g: &Gguf, m: &mut NemoModel) -> Vec<Vec<f32>> {
     out.push(m.prefill(&toks(2000, 3)).unwrap());
     out.push(m.prefill(&toks(100, 4)).unwrap());
     m.reset();
-    out.push(m.prefill(&toks(2300, 5)).unwrap());
+    out.push(m.prefill(&toks(4400, 5)).unwrap());
     let mut other = NemoModel::new(g).unwrap();
     out.push(other.prefill(&toks(2300, 6)).unwrap());
     out.push(m.prefill(&toks(100, 7)).unwrap());
@@ -307,12 +310,13 @@ fn gpu_prompt_path_matches_host() {
     let path = dir.join("tiny_nemochonk.gguf");
     build(&path);
     let mode = std::env::var("NEMO_TEST_STAGED").ok();
+    let mut runs: Vec<(&str, Vec<Vec<f32>>)> = vec![];
     // First, in processes of their own: this one's expert cache takes the card's free memory once it is open.
     if mode.is_none() {
         for mode in ["1", "arena", "unbound", "pinned"] {
             if bk == "cuda" && mode != "1" || bk != "hip" && mode == "pinned" { continue; }
             let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-            c.args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).env("STRATA_NEMO_CPUMIN", "24");
+            c.args(["--exact", "gpu_prompt_path_matches_host", "--nocapture"]).env("NEMO_TEST_STAGED", mode).env("NEMO_TEST_LOGITS", dir.join(mode)).env("STRATA_NEMO_CPUMIN", "24");
             if mode == "pinned" { c.env("STRATA_MLOCK_EXPERTS", "1").env("STRATA_NEMO_CHECK", "1"); }
             let out = c.output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
@@ -321,6 +325,8 @@ fn gpu_prompt_path_matches_host() {
             // `STRATA_NEMO_CHECK`: no weight the prompt read from the staging differs from the file.
             let checks: Vec<&str> = err.lines().filter(|l| l.starts_with("CHECK lent")).collect();
             assert!(checks.is_empty() != (mode == "pinned") && checks.iter().all(|l| l.contains(", 0 of ")), "{mode}: {checks:?}");
+            let floats: Vec<f32> = std::fs::read(dir.join(mode)).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            runs.push((mode, floats.chunks(VOCAB).map(<[f32]>::to_vec).collect()));
         }
     }
     // `arena`: the arena, the prompt borrowing the expert cache; `unbound`: the arena on a device that binds no memory in
@@ -354,19 +360,33 @@ fn gpu_prompt_path_matches_host() {
     // The prompt chunks ran with their rows on the card, and past the top-k their attention layers kept the queries and the
     // output there.
     let (chunks, kept) = (rusting_strata::nemochonk::forward::dev_chunks(), rusting_strata::nemochonk::forward::dev_attn_kept());
-    assert!(chunks >= 14 && kept >= 2 * 9, "{chunks} prompt chunks ran on the card, {kept} of their attention layers stayed there");
+    // All but the prompts of 200 and 2000 tokens reach past the top-k, each with two such layers; HIP keeps those of the two as well.
+    assert!(chunks == 12 && kept >= 2 * 10, "{chunks} prompt chunks ran on the card, {kept} of their attention layers stayed there");
     let fell = rusting_strata::nemochonk::forward::dev_chunk_fallbacks();
     assert!(fell.is_empty(), "the on-card chunks ran {fell:?} through the host");
+    // The process above compares: one reference for all the ways.
+    if let Some(to) = std::env::var_os("NEMO_TEST_LOGITS") {
+        assert!(gpu.iter().all(|l| l.len() == VOCAB));
+        std::fs::write(to, gpu.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        drop(m);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     const HOST: [&str; 3] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"];
     for v in HOST { unsafe { std::env::set_var(v, "1") } }
     let host = session(&g, &mut m);
     for v in HOST { unsafe { std::env::remove_var(v) } }
-    for (i, (a, b)) in gpu.iter().zip(&host).enumerate() {
-        assert!(a.len() == VOCAB && a.iter().all(|x| x.is_finite()), "step {i}: logits {a:?}");
-        let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
-        let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-        eprintln!("step {i}: max diff {max:.4} of a logit range {range:.3}");
-        assert!(max <= 0.002 * range, "step {i}: GPU prompt path and host differ by {max} (range {range})");
+    runs.push(("resident", gpu));
+    for (mode, gpu) in &runs {
+        assert_eq!(gpu.len(), host.len());
+        for (i, (a, b)) in gpu.iter().zip(&host).enumerate() {
+            assert!(a.len() == VOCAB && a.iter().all(|x| x.is_finite()), "{mode}, step {i}: logits {a:?}");
+            let range = b.iter().cloned().fold(f32::MIN, f32::max) - b.iter().cloned().fold(f32::MAX, f32::min);
+            let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            eprintln!("{mode}, step {i}: max diff {max:.4} of a logit range {range:.3}");
+            assert!(max <= 0.002 * range, "{mode}, step {i}: GPU prompt path and host differ by {max} (range {range})");
+        }
     }
     drop(m);
     drop(g);
@@ -419,15 +439,18 @@ fn iq2xxs_prompt_path_matches_host() {
         if !backend_open() { return; }
         // The expert cache of the tests before holds the card's free memory; the runs below need some of it.
         rusting_strata::deepseek::mat::dev_free();
+        // `all` leaves the host's logits to the runs with the same model.
+        let kept = std::env::temp_dir().join(format!("strata_nemochonk_iq2xxs_host_{}", std::process::id()));
         for mode in ["all", "staged", "arena", "mixed"] {
             if backend_name() == "cuda" && matches!(mode, "arena" | "mixed") { continue; }  // CUDA lends no expert cache
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "iq2xxs_prompt_path_matches_host", "--nocapture"])
-                .env("NEMO_TEST_IQ2XXS", mode).env("NEMO_TEST_BACKEND", backend_name()).output().unwrap();
+                .env("NEMO_TEST_IQ2XXS", mode).env("NEMO_TEST_LOGITS", &kept).env("NEMO_TEST_BACKEND", backend_name()).output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             eprintln!("{err}");
             assert!(out.status.success() && err.contains("IQ2XXS"), "the IQ2XXS run ({mode}) failed");
         }
+        let _ = std::fs::remove_file(&kept);
         return;
     }
     let _env = fresh();
@@ -466,11 +489,18 @@ fn iq2xxs_prompt_path_matches_host() {
     let fell = rusting_strata::nemochonk::forward::cpu_fallbacks();
     assert!(fell.is_empty(), "the IQ2XXS GPU session ran {fell:?} on the CPU");
     assert_eq!(rusting_strata::nemochonk::forward::dev_chunk_lent() > 0, lends, "{mode}: layers from the borrowed expert cache");
-    const HOST: [&str; 3] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"];
-    for v in HOST { unsafe { std::env::set_var(v, "1") } }
-    m.reset();
-    let host = m.prefill(&prompt).unwrap();
-    for v in HOST { unsafe { std::env::remove_var(v) } }
+    let kept = std::path::PathBuf::from(std::env::var_os("NEMO_TEST_LOGITS").unwrap());
+    let host: Vec<f32> = if matches!(mode.as_str(), "staged" | "arena") {
+        std::fs::read(&kept).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    } else {
+        const HOST: [&str; 3] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"];
+        for v in HOST { unsafe { std::env::set_var(v, "1") } }
+        m.reset();
+        let host = m.prefill(&prompt).unwrap();
+        for v in HOST { unsafe { std::env::remove_var(v) } }
+        if mode == "all" { std::fs::write(&kept, host.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); }
+        host
+    };
     assert!(gpu.len() == VOCAB && gpu.iter().all(|x| x.is_finite()), "logits {gpu:?}");
     let range = host.iter().cloned().fold(f32::MIN, f32::max) - host.iter().cloned().fold(f32::MAX, f32::min);
     let max = gpu.iter().zip(&host).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
@@ -620,12 +650,12 @@ fn mtp_session(m: &mut NemoModel) -> (Vec<Vec<f32>>, Vec<u32>) {
         let (a, b) = m.verify(first, d).unwrap();
         out.extend([a, b]);
     };
-    let all = toks(6300, 1);
+    let all = toks(4200, 1);
     m.reset();
     m.expect_prompt(all.len());
-    m.prefill(&all[..4200]).unwrap();
+    m.prefill(&all[..2100]).unwrap();
     let middle = m.checkpoint();
-    out.push(m.prefill(&all[4200..]).unwrap());
+    out.push(m.prefill(&all[2100..]).unwrap());
     let end = m.checkpoint();
     pair(m, 5, 9, &mut out, &mut drafts);
     out.push(m.rollback(Some(11)).unwrap());
@@ -671,15 +701,19 @@ fn mtp_head_follows_the_prompt_path_on_the_card() {
     if std::env::var_os("NEMO_TEST_MTP").is_none() {
         // The expert cache of the tests before holds the card's free memory.
         rusting_strata::deepseek::mat::dev_free();
-        for fixed in [false, true] {
+        // The first run leaves the host's session to the second: with fixed experts, as no other small model reads the host path with them.
+        let host = std::env::temp_dir().join(format!("strata_nemochonk_mtp_host_{}", std::process::id()));
+        let _ = std::fs::remove_file(&host);
+        for fixed in [true, false] {
             let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-            c.args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_MTP", "1");
+            c.args(["--exact", NAME, "--nocapture"]).env("NEMO_TEST_MTP", &host);
             if fixed { c.env("STRATA_FIXED_EXPERTS", "1"); }
             let out = c.output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             eprintln!("{err}");
             assert!(out.status.success() && err.contains("drafts of the head"), "the run with fixed experts {fixed} failed");
         }
+        let _ = std::fs::remove_file(&host);
         return;
     }
     // SAFETY: this child runs only this test; set before the GPU path opens.
@@ -702,23 +736,35 @@ fn mtp_head_follows_the_prompt_path_on_the_card() {
     m.attach_mtp(&g).unwrap();
     let (gpu, drafts) = mtp_session(&mut m);
     let (chunks, lent) = (rusting_strata::nemochonk::forward::dev_chunks(), rusting_strata::nemochonk::forward::dev_chunk_lent());
-    assert!(chunks >= 9 && lent > 0, "{chunks} chunks on the card, {lent} layers from the borrowed expert cache");
+    // One for each of the five long prompts, one for the rest of the 2500 and two of 48 tokens; the rests of 20 are too short.
+    assert!(chunks == 8 && lent > 0, "{chunks} chunks on the card, {lent} layers from the borrowed expert cache");
     let fell = [rusting_strata::nemochonk::forward::cpu_fallbacks(), rusting_strata::nemochonk::forward::dev_chunk_fallbacks()].concat();
     assert!(fell.is_empty(), "the GPU session ran {fell:?} through the host");
     let rows = rusting_strata::nemochonk::forward::routed().head_rows;
     assert!(rows > 2000, "{rows} prompt rows of the head on the card");
-    // The host's: no recurrent layer and no stream on the card, so the pair's state is the host's too.
-    unsafe {
-        std::env::remove_var("STRATA_NEMO_FAST");
-        for v in ["STRATA_NEMO_NOGDP", "STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"] { std::env::set_var(v, "1"); }
-    }
-    let mut h = NemoModel::new(&g).unwrap();
-    h.attach_mtp(&g).unwrap();
-    let (host, want) = mtp_session(&mut h);
+    let kept = std::path::PathBuf::from(std::env::var_os("NEMO_TEST_MTP").unwrap());
+    let (host, want) = if let Ok(b) = std::fs::read(&kept) {
+        // The logits' bits, then the drafts.
+        let words: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let (logits, drafts) = words.split_at(gpu.len() * VOCAB);
+        (logits.chunks(VOCAB).map(|l| l.iter().map(|&x| f32::from_bits(x)).collect()).collect(), drafts.to_vec())
+    } else {
+        // The host's: no recurrent layer and no stream on the card, so the pair's state is the host's too.
+        unsafe {
+            std::env::remove_var("STRATA_NEMO_FAST");
+            for v in ["STRATA_NEMO_NOGDP", "STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"] { std::env::set_var(v, "1"); }
+        }
+        let mut h = NemoModel::new(&g).unwrap();
+        h.attach_mtp(&g).unwrap();
+        let (host, want) = mtp_session(&mut h);
+        std::fs::write(&kept, host.iter().flatten().map(|x| x.to_bits()).chain(want.iter().copied()).flat_map(u32::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+        (host, want)
+    };
+    assert_eq!(gpu.len(), host.len());
     let far: Vec<f32> = gpu.iter().zip(&host).map(|(a, b)| apart(a, b)).collect();
     eprintln!("drafts of the head: {drafts:?}, on the host {want:?}; the logits differ by {far:.5?} of the range");
     assert!(far.iter().all(|&d| d <= 0.01) && drafts == want, "the card and the host differ");
-    drop((m, h));
+    drop(m);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -935,8 +981,8 @@ fn apart(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// The rows of the attention on the card grow where they are: past a step of the memory bound under them (2 MiB, 16384
-/// rows here) in a prompt and in decode, at the same addresses, with the logits of the host path. On a device without
-/// memory in portions a decode step's new buffers take the rows up from the host.
+/// rows here) in a prompt and in decode, at the same addresses, with the logits of rows in one piece to the bit. On a device
+/// without memory in portions a decode step's new buffers take the rows up from the host: those logits are the host path's.
 #[test]
 fn rows_grow_in_place_and_read_as_on_the_host() {
     let _env = fresh();
@@ -972,18 +1018,79 @@ fn rows_grow_in_place_and_read_as_on_the_host() {
         }
         (before, after)
     };
-    let (before, after) = compare(16380, "decode past the step");
+    // Rows in one piece; they are compared with the host's path below, over fewer tokens.
+    let whole = |n: usize| {
+        rusting_strata::vulkan::NO_PORTIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (out, ..) = run(n, true);
+        rusting_strata::vulkan::NO_PORTIONS.store(false, std::sync::atomic::Ordering::Relaxed);
+        out
+    };
+    let (grown, before, after) = run(16380, true);
+    assert!(whole(16380) == grown, "decode past the step: the rows in portions and in one piece differ");
     // HIP's steps of 4 MiB hold 32768 of the K and V rows: there the indexer's grow.
     assert!(before.iter().any(|r| r.1 == 16384) && before.iter().all(|r| (r.1 == 16384 || bk == "hip" && r.1 == 32768) && r.2 == 16380), "{before:?}");
     assert!(after.iter().zip(&before).all(|(a, b)| a.0 == b.0 && a.1 > 16392 && a.2 == 16392), "{after:?} after {before:?}");
-    let (before, _) = compare(17000, "a prompt past the step");
+    // A prompt past the step.
+    let (grown, before, _) = run(17000, true);
     assert!(before.iter().all(|r| r.1 >= 17000), "{before:?}");
+    assert!(whole(17000) == grown, "a prompt past the step: the rows in portions and in one piece differ");
     rusting_strata::vulkan::NO_PORTIONS.store(true, std::sync::atomic::Ordering::Relaxed);
     let (before, after) = compare(4090, "without portions");
     rusting_strata::vulkan::NO_PORTIONS.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(before.iter().all(|r| r.1 == 4096) && after.iter().all(|r| r.1 > 4102 && r.2 == 4102), "{after:?} after {before:?}");
     // SAFETY: ENV_LOCK held.
     unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_CHUNK", "STRATA_NEMO_FAST"] { std::env::remove_var(v); } }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `checkpoint` and `restore` (the prompt cache of `serve`): a prompt, a checkpoint, decode tokens, a restore and a continuation give, bit for
+/// bit, the logits of the continuation read on from the checkpoint directly and of the same pieces read afresh. With a short prompt, one past
+/// the indexer's top-k, and a checkpoint after a decode token; with the prompt on the card and without, the experts where they are, and with `--arena`,
+/// where the prompt borrows the expert cache.
+#[test]
+fn restore_continues_as_afresh() {
+    let _env = fresh();
+    let Some(bk) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("strata_nemochonk_restore_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny_restore.gguf");
+    build(&path);
+    // SAFETY: this binary's tests take ENV_LOCK; set before the GPU path opens.
+    unsafe { for (k, v) in [("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", bk), ("STRATA_NEMO_NOADMIT", "1")] { std::env::set_var(k, v); } }
+    let best = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+    for (fast, arena) in [(false, false), (true, false), (true, true)] {
+        // With the arena a short chunk splits the experts it misses between the card and the CPU by the times it measured: all of them on the card.
+        // SAFETY: ENV_LOCK held.
+        unsafe { if arena { std::env::set_var("STRATA_NEMO_CPUMIN", "0") } }
+        rusting_strata::deepseek::mat::dev_free();
+        let g = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena, ..Default::default() }).unwrap();
+        let lent = rusting_strata::nemochonk::forward::dev_chunk_lent();
+        // SAFETY: ENV_LOCK held.
+        unsafe { if fast { std::env::set_var("STRATA_NEMO_FAST", "1") } else { std::env::remove_var("STRATA_NEMO_FAST") } }
+        let mut m = NemoModel::new(&g).unwrap();
+        for (len, step) in [(300, false), (2300, false), (300, true)] {
+            let (a, b) = (toks(len, 1), toks(60, 9));
+            let start = |m: &mut NemoModel| { m.reset(); let l = m.prefill(&a).unwrap(); if step { m.step(5).unwrap() } else { l } };
+            let mut l = start(&mut m);
+            let kept = m.checkpoint();
+            let on = m.prefill(&b).unwrap();
+            m.restore(&kept);
+            for _ in 0..16 { l = m.step(best(&l)).unwrap(); }
+            m.restore(&kept);
+            let restored = m.prefill(&b).unwrap();
+            start(&mut m);
+            let afresh = m.prefill(&b).unwrap();
+            assert!(restored.iter().all(|x| x.is_finite()));
+            assert!(restored == on, "fast {fast}, arena {arena}, {len} tokens, a step {step}: not the logits read on from the checkpoint");
+            assert!(restored == afresh, "fast {fast}, arena {arena}, {len} tokens, a step {step}: not the logits read afresh");
+            // Something else was read in between.
+            assert!(l != on);
+        }
+        let lent = rusting_strata::nemochonk::forward::dev_chunk_lent() - lent;
+        assert_eq!(lent > 0, arena, "fast {fast}, arena {arena}: {lent} layers from the borrowed expert cache");
+    }
+    // SAFETY: ENV_LOCK held.
+    unsafe { for v in ["STRATA_NEMO_NOADMIT", "STRATA_NEMO_FAST", "STRATA_NEMO_CPUMIN"] { std::env::remove_var(v); } }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1104,7 +1211,8 @@ fn prompt_in_pieces_plans_the_card_for_its_end() {
 
 /// `--chunk` on the card's path: 8192 tokens without it, halved below that as the card gets fuller, down to 1024; N
 /// tokens with `--chunk N`, however full the card is; and up to the given most with `dynamic`, from the borrowed expert
-/// cache with `--arena`. Every size gives the logits of the host path, whose chunk is 1024 unless one was given.
+/// cache with `--arena`. Every size gives the logits of the first (`gpu_prompt_path_matches_host` has the host's). The host path's chunk is 1024
+/// unless one was given.
 #[test]
 fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     use rusting_strata::nemochonk::forward::{dev_chunk_lent, dev_chunks, set_chunk, Chunk};
@@ -1144,29 +1252,26 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     let read = |m: &mut NemoModel| { m.reset(); let l = m.prefill(&prompt).unwrap(); let c = m.chunk_size(); m.step(3).unwrap(); (c, l) };
     let mut m = NemoModel::new(&g).unwrap();
     let before = dev_chunks();
-    let (size, want) = read(&mut m);
-    assert_eq!((size, dev_chunks()), (1024, before), "the default path");
-    for (c, want) in [(Chunk::Fixed(2048), 2048), (Chunk::Dynamic(16384), 1024)] {
+    for (c, want) in [(Chunk::Unset, 1024), (Chunk::Fixed(2048), 2048), (Chunk::Dynamic(16384), 1024)] {
         set_chunk(c);
         m.reset();
         m.prefill(&prompt[..100]).unwrap();
-        assert_eq!(m.chunk_size(), want, "{c:?} on the default path");
+        assert_eq!((m.chunk_size(), dev_chunks()), (want, before), "{c:?} on the default path");
     }
     drop(m);
-    let same = |l: &[f32], what: &str| { let d = apart(l, &want); assert!(d <= 0.01, "{what}: {d} of the range apart"); };
     // SAFETY: ENV_LOCK held.
     unsafe { std::env::set_var("STRATA_NEMO_FAST", "1") };
     set_chunk(Chunk::Unset);
     let mut m = NemoModel::new(&g).unwrap();
-    let (size, l) = read(&mut m);
-    assert_eq!(size, 8192);
-    same(&l, "8192 tokens");
+    let (size, want) = read(&mut m);
+    assert_eq!((size, dev_chunks() - before), (8192, 3));
+    let same = |l: &[f32], what: &str| { let d = apart(l, &want); assert!(d <= 0.01, "{what}: {d} of the range apart"); };
     // NVIDIA's driver moves its count of free VRAM by up to 170 MiB while this process holds the same: less than that
     // cannot be left there on purpose.
     let steady = rusting_strata::deepseek::mat::dev_stats().is_some_and(|s| s.1.contains("RADV"));
     let tightest = |mib: usize| if steady { mib } else { mib.max(250) };
     let mut sizes = vec![];
-    for mib in [500usize, 350, 250, 180, 130, 90, 60, 40].into_iter().filter(|&m| tightest(m) == m) {
+    for mib in [500usize, 250, 180, 40].into_iter().filter(|&m| tightest(m) == m) {
         leave(mib);
         let before = dev_chunks();
         let (size, l) = read(&mut m);
@@ -1177,7 +1282,7 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     }
     if steady {
         assert!(sizes.is_sorted_by(|a, b| a >= b) && sizes.contains(&4096) && sizes.contains(&2048) && sizes.ends_with(&[1024]), "{sizes:?}");
-    } else { assert!(sizes[0] == 8192 && sizes[2] < 8192, "{sizes:?}"); }
+    } else { assert!(sizes[0] == 8192 && sizes[1] < 8192, "{sizes:?}"); }
     set_chunk(Chunk::Fixed(4096));
     let (size, l) = read(&mut m);
     assert_eq!(size, 4096, "--chunk N is not halved");

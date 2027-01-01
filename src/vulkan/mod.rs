@@ -4685,6 +4685,8 @@ mod tests {
             sel[r * sst] = cells.len() as i32;
             sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
         }
+        let floats = |buf: &[u16], m: u32| -> Vec<f32> { (0..rows * hd).map(|i| kv_val(buf, i / hd, hd, i % hd, m)).collect() };
+        let (kf, vf) = (floats(&kc, km), floats(&vc, vm));
         let mut cpu = vec![0f32; q.len()];
         for r in 0..t {
             let dense = sel[r * sst] < 0;
@@ -4694,12 +4696,14 @@ mod tests {
             for h in 0..nh {
                 let kh = h / (nh / nkv);
                 let qrow = &q[r * nh * hd + h * hd..r * nh * hd + (h + 1) * hd];
-                let sc: Vec<f32> = cells.iter().map(|&c| (0..hd).map(|d| qrow[d] * kv_val(&kc, c as usize * nkv + kh, hd, d, km)).sum::<f32>() * scale).collect();
+                let row = |c: i32| (c as usize * nkv + kh) * hd;
+                let sc: Vec<f32> = cells.iter().map(|&c| qrow.iter().zip(&kf[row(c)..]).map(|(q, k)| q * k).sum::<f32>() * scale).collect();
                 let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let e: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
                 let den: f32 = e.iter().sum();
-                for d in 0..hd {
-                    let a: f32 = cells.iter().enumerate().map(|(j, &c)| e[j] * kv_val(&vc, c as usize * nkv + kh, hd, d, vm)).sum();
+                let mut sums = vec![0f32; hd];
+                for (e, &c) in e.iter().zip(cells) { for (a, v) in sums.iter_mut().zip(&vf[row(c)..]) { *a += e * v; } }
+                for (d, a) in sums.into_iter().enumerate() {
                     let gate = if gated { 1.0 / (1.0 + (-qg[r * nh * 2 * hd + h * 2 * hd + hd + d]).exp()) } else { 1.0 };
                     cpu[r * nh * hd + h * hd + d] = a / den * gate;
                 }

@@ -81,8 +81,8 @@ mod tests {
         fn open(&self) -> Box<dyn Backend> { self.1.share().unwrap_or_else(|_| crate::backend::open(Some(self.0), 0).unwrap()) }
     }
 
-    /// An adapter on each kind of dense matrix of a small Q8_0 model in turn, with DeltaNet, attention, a shared expert, and with and without
-    /// hyper-connections: the logits move, and as they do with the adapter baked into the weights. All other matrices are F32 copies, because a
+    /// An adapter on each kind of dense matrix of a small Q8_0 model in turn, with DeltaNet, attention and a shared expert, and with
+    /// hyper-connections on each of theirs and on all the others at once: the logits move, and as they do with the adapter baked into the weights. All other matrices are F32 copies, because a
     /// quantized one behind the adapter rounds its x to 8 bits, and another rounding of the least change before it then moves the logits by
     /// several percent of an adapter's effect. With an F32 copy of the matrix itself the step is the only difference left; beside
     /// the quantized one there is the rounding of its own x too, and the test measures that without an adapter.
@@ -101,15 +101,18 @@ mod tests {
             let base: Vec<_> = gpus.iter().map(|gpu| run(&plain, gpu)).collect();
             // By kind, in the last block that has it: `blk.N.` cut off.
             let kinds: std::collections::BTreeMap<String, String> = dense_targets(&g).into_iter().map(|n| (n.trim_start_matches("blk.").trim_start_matches(|c: char| c.is_ascii_digit()).to_string(), n)).collect();
-            for name in kinds.into_values() {
-                write_lora(&lora, &g, std::slice::from_ref(&name), 3, 0.5);
+            // With hyper-connections their own matrices in turn; the others, which the model without them has too, at once.
+            let (own, others): (Vec<String>, Vec<String>) = kinds.into_values().partition(|n| !hc || n.contains("hc_"));
+            for names in own.chunks(1).chain((!others.is_empty()).then_some(&others[..])) {
+                let name = names.join(", ");
+                write_lora(&lora, &g, names, 3, 0.5);
                 let load = |s: f32| Model::load_for_gpu(&g, None, &[(lora.to_str().unwrap().to_string(), s)]).unwrap();
                 let (mut rounded, mut quantized, mut step, mut baked) = (load(0.0), load(1.0), load(1.0), Model::load_with_lora(&g, &[(lora.to_str().unwrap().to_string(), 1.0)]).unwrap());
                 assert!(rounded.w.lora_baked.is_empty() && rounded.run_time_names().is_empty(), "strength 0 is no adapter");
                 let on = quantized.run_time_names();
                 // Few rows are cheaper as an F32 copy than their factors, and the hyper-connections have no run-time step.
-                let few = ["ssm_beta_alpha", "ssm_ba", "ffn_gate_inp", "hc_"].iter().any(|s| name.contains(s));
-                assert_eq!((on.is_empty(), quantized.w.lora_baked.is_empty()), (few, !few), "{name}");
+                let few = |n: &String| ["ssm_beta_alpha", "ssm_ba", "ffn_gate_inp", "hc_"].iter().any(|s| n.contains(s));
+                assert_eq!((on.is_empty(), quantized.w.lora_baked.is_empty()), (names.iter().all(few), !names.iter().any(few)), "{name}");
                 for m in [&mut rounded, &mut quantized] { m.on_f32(|n| on.iter().any(|o| o == n)); }
                 for m in [&mut step, &mut baked] { m.on_f32(|_| false); }
                 for (gpu, base) in gpus.iter().zip(&base) {
@@ -118,7 +121,7 @@ mod tests {
                         let (moved, off, off_q, noise) = (far(want, &base[i]), far(&step[i], want), far(&quantized[i], want), far(&rounded[i], &base[i]));
                         eprintln!("LORA {} hc {hc} {name} step {i}: moves {moved:.1e}; of that off {:.5} beside F32, {:.4} beside Q8_0, whose rounding alone is {:.4}", gpu.0, off / moved, off_q / moved, noise / moved);
                         // One key takes the whole attention whatever k is. The prompt GEMMs multiply in f16: 5e-4 of logits about 1.
-                        let still = i == 0 && name.contains("attn_k.");
+                        let still = i == 0 && !hc && name.contains("attn_k.");
                         if (moved < 6e-4) != still || off > 0.01 * moved + 5e-4 || off_q > 3.0 * noise + 0.01 * moved + 5e-4 { bad.push(format!("{}, hc {hc}, {name}, step {i}: moves {moved:.1e}, off {off:.1e} and {off_q:.1e}, noise {noise:.1e}", gpu.0)); }
                     }
                 }
