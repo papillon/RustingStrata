@@ -4667,7 +4667,8 @@ mod tests {
         let scale = 1.0 / (hd as f32).sqrt();
         let mut st = 7u32 + (nh * 131 + step0) as u32;
         let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
-        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        // Wide enough that the softmax is not nearly even: it would hide a wrong scale of the scores.
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| 8.0 * rnd()).collect();
         let qg: Vec<f32> = if gated { (0..t * nh * 2 * hd).map(|_| 4.0 * rnd()).collect() } else { vec![] };
         let rows = (step0 + t) * nkv;
         let mut kc = vec![0u16; rows * crate::cuda::kv_mode_words(km, hd, hd)];
@@ -4725,7 +4726,7 @@ mod tests {
         let wg = gather.iter().zip(&cpu).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         let mag = cpu.iter().map(|v| v.abs()).fold(0f32, f32::max);
         eprintln!("G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| {wg:e} (max |out| {mag:e})", nh / nkv);
-        assert!(mag > 1e-3 && wg < 1e-4, "G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| = {wg}", nh / nkv);
+        assert!(mag > 1e-3 && wg < 1e-5, "G {} step {step0} gate {gated} K/V {km}/{vm}: gather vs the fp32 reference: max |diff| = {wg}", nh / nkv);
     }
 
     /// `attn_prefill_gather` against the masked tile sweep (`attn_prefill_m`) on the same Q/K/V and the same selected
