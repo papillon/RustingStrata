@@ -380,10 +380,26 @@ const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
 /// Bytes of the quantized-x scratch buffer.
 const XQ: usize = 4 << 20;
 
+/// The Vulkan loader and its instance, once both are there. Kept for the process, like `hip::ffi::HIP`: the loader unloads the driver
+/// with the last instance, and NVIDIA's (620.85.02) leaves some static TLS behind each time, so the 20th load found no card.
+static LOADER: Mutex<Option<&'static (ash::Entry, ash::Instance)>> = Mutex::new(None);
+
+fn loader() -> anyhow::Result<&'static (ash::Entry, ash::Instance)> {
+    let mut kept = LOADER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = *kept { return Ok(l); }
+    let entry = unsafe { ash::Entry::load() }.context("Vulkan init")?;
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.context("Vulkan init")?;
+    Ok(kept.insert(Box::leak(Box::new((entry, instance)))))
+}
+
+/// Held while a device is created or destroyed: NVIDIA's driver crashed in `vkDestroyDevice` while other threads did the same.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 struct Inner {
     timeline: Arc<()>,
-    _entry: ash::Entry,
-    instance: ash::Instance,
+    /// The one of the process (`loader`).
+    instance: &'static ash::Instance,
     pd: vk::PhysicalDevice,
     dev: ash::Device,
     queue: vk::Queue,
@@ -792,8 +808,8 @@ impl Drop for Inner {
             self.dev.destroy_semaphore(self.tsem, None);
             for &p in st.pipes.values() { self.dev.destroy_pipeline(p, None) }
             self.dev.destroy_pipeline_layout(self.layout, None);
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             self.dev.destroy_device(None);
-            self.instance.destroy_instance(None);
         }
     }
 }
@@ -884,16 +900,13 @@ impl Vk {
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
         if std::env::var_os("radv_device_coherent_memory").is_none() { unsafe { std::env::set_var("radv_device_coherent_memory", "true") } }
-        let entry = unsafe { ash::Entry::load() }.context("Vulkan init")?;
-        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
-            .context("Vulkan init")?;
+        let (entry, instance) = loader()?;
         let mut usable = vec![];
         let mut why = vec![];
         for pd in unsafe { instance.enumerate_physical_devices() }.unwrap_or_default() {
             let p = unsafe { instance.get_physical_device_properties(pd) };
             let name = p.device_name_as_c_str().map_or("?".into(), |s| s.to_string_lossy().into_owned());
-            match unusable(&instance, pd) { None => usable.push((pd, name, p.device_type)), Some(w) => why.push(format!("{name}: {w}")) }
+            match unusable(instance, pd) { None => usable.push((pd, name, p.device_type)), Some(w) => why.push(format!("{name}: {w}")) }
         }
         // Discrete GPUs first (stable), so device 0 is the dedicated card, not an integrated GPU that comes first in the driver's list.
         usable.sort_by_key(|u| match u.2 { vk::PhysicalDeviceType::DISCRETE_GPU => 0, vk::PhysicalDeviceType::INTEGRATED_GPU => 1, _ => 2 });
@@ -908,11 +921,9 @@ impl Vk {
         }).collect();
         let pick = crate::backend::device_order(&crate::cuda::device_uuids(), &ids).get(device).copied().flatten();
         let Some((pd, name)) = pick.map(|i| usable[i].clone()) else {
-            unsafe { instance.destroy_instance(None) };
             return Err(anyhow!("no usable Vulkan device {device} ({} usable; {})", usable.len(), why.join("; "))).context("Vulkan init");
         };
         crate::say!("vulkan device {device}: {name}");
-        // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
@@ -936,7 +947,7 @@ impl Vk {
         // 16 x 16 x 16 f16 products summed in f32 and 16 x 16 x 32 int8 ones summed in int32, per subgroup: the
         // mma.sync shapes of the CUDA kernels.
         // AMD RDNA has the f16 shape but int8 only as 16 x 16 x 16, so its gemmi runs without them.
-        let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+        let cm = ash::khr::cooperative_matrix::Instance::new(entry, instance);
         let props = if has(ash::khr::cooperative_matrix::NAME) { unsafe { cm.get_physical_device_cooperative_matrix_properties(pd) }
             .unwrap_or_default() } else { vec![] };
         let shape = |k, ab, cr| props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, k) && c.scope == vk::ScopeKHR::SUBGROUP
@@ -1072,6 +1083,7 @@ impl Vk {
         let mut qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
         let base_exts = exts.len();
         if let (Some(_), Some(n)) = (gp, gp_ext) { qi[0] = qi[0].push_next(&mut gpi); exts.push(n.as_ptr()); }
+        let one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
             .enabled_extension_names(&exts).push_next(&mut f), None) };
         if gp.is_some() && dev.is_err() {
@@ -1082,6 +1094,7 @@ impl Vk {
             dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
                 .enabled_extension_names(&exts).push_next(&mut f), None) };
         }
+        drop(one);
         let dev = dev.with_context(|| format!("create device {name}"))?;
         let queue = unsafe { dev.get_device_queue(qf, 0) };
         let tq = tf.map(|f| unsafe { dev.get_device_queue(f, 0) });
@@ -1134,7 +1147,7 @@ impl Vk {
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0, copy_bwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), hosts: BTreeMap::new(), err: Default::default(), moe_ind: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
-        let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
+        let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
@@ -1156,7 +1169,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), sparse, margin: Default::default(), overcommit: Mutex::new((None, 0)), igpu, xmx, xmx_i8, intel, q8_0_mmvq, wg_invocations: limits.max_compute_work_group_invocations, wg_x: limits.max_compute_work_group_size[0], rdna2, gfx11, fast_sum, fuse_down, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, moe_rpw_num, fp64, fp16, f16_acc, gqa1, coop, vote, dp_tile, attn_dotk, dotk_logged: Default::default(), attn_rates: Default::default(), coop_i8, coop_f8, dp4, explicit_handoff, host_mailbox, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1683,7 +1696,7 @@ impl Inner {
         unsafe { self.dev.destroy_shader_module(m, None) };
         let p = r.map_err(|e| e.1).with_context(|| format!("create pipeline {name}"))?[0];
         if self.stats {
-            let pe = ash::khr::pipeline_executable_properties::Device::new(&self.instance, &self.dev);
+            let pe = ash::khr::pipeline_executable_properties::Device::new(self.instance, &self.dev);
             let s = unsafe { pe.get_pipeline_executable_statistics(&vk::PipelineExecutableInfoKHR::default().pipeline(p)) }?;
             let v = s.iter().map(|s| format!("{} {}", s.name_as_c_str().map_or("?".into(), |n| n.to_string_lossy()), unsafe {
                 match s.format { vk::PipelineExecutableStatisticFormatKHR::INT64 => s.value.i64.to_string(),
