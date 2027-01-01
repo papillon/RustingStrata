@@ -26,6 +26,25 @@ fn memory_ops_round_trip() {
     }
 }
 
+/// Every test, and every model `serve` loads, opens a card of its own, so a process opens many one after another. NVIDIA's driver
+/// (620.85.02) found no card at the 20th when each came with its own Vulkan instance.
+#[test]
+fn vulkan_opens_many_times() {
+    let _g = common::gpu_lock();
+    for i in 0..32 {
+        let g = match common::vk_new() {
+            Ok(g) => Box::new(g) as Box<dyn rusting_strata::backend::Backend>,
+            Err(e) if i == 0 && format!("{e}") == "Vulkan init" => return eprintln!("SKIP: vulkan: {e:#}"),
+            Err(e) => panic!("Vulkan device {i} of this process: {e:#}"),
+        };
+        // A kernel too: the driver compiles it.
+        let (a, b) = (g.zeros::<f32>(64).unwrap(), g.zeros::<f32>(64).unwrap());
+        g.put(&[1.0f32; 64], &b, 0).unwrap();
+        g.add(a.addr(), b.addr(), 64).unwrap();
+        assert_eq!(g.get::<f32>(&a, 0, 64).unwrap(), [1.0; 64]);
+    }
+}
+
 /// A memset of more than 4 GiB clears its last bytes too. On RADV one vkCmdFillBuffer of that size stopped at 4 GiB,
 /// so under --chunk dynamic the 16384-token prefill slab (4240 MB in the expert arena) kept old expert bytes past it,
 /// and the combine added them into the zero-expected `mo` rows from 14304 on (NaN logits). The buffer is above
