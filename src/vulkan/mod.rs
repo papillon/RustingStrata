@@ -393,6 +393,40 @@ fn loader() -> anyhow::Result<&'static (ash::Entry, ash::Instance)> {
     Ok(kept.insert(Box::leak(Box::new((entry, instance)))))
 }
 
+/// NVIDIA devices that are open, for `close_at_exit`.
+#[cfg(target_os = "linux")]
+static OPEN: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(vec![]);
+
+/// Closes the devices still open when the process ends, such as one in a static. NVIDIA's driver goes on optimizing a pipeline in a thread
+/// of its own after it has returned it. At exit the destructors of its shader compiler ran while that thread was still compiling, and
+/// the process crashed after its work was done. `vkDestroyDevice` waits for the thread.
+#[cfg(target_os = "linux")]
+extern "C" fn close_at_exit() {
+    let open = std::mem::take(&mut *OPEN.lock().unwrap_or_else(|e| e.into_inner()));
+    'devices: for vk in open.iter().filter_map(|w| w.upgrade()) {
+        // Never closed a second time.
+        let vk: &'static Arc<Inner> = Box::leak(Box::new(vk));
+        // Whoever records or submits holds the state. A thread that does not give it back within a second keeps its device open.
+        let t = std::time::Instant::now();
+        let st = loop {
+            match vk.st.try_lock() {
+                Ok(st) => break st,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(_) if t.elapsed().as_secs() > 0 => continue 'devices,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        };
+        unsafe {
+            let _ = vk.dev.device_wait_idle();
+            for &p in st.pipes.values() { vk.dev.destroy_pipeline(p, None) }
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            vk.dev.destroy_device(None);
+        }
+        // No other thread records or submits again.
+        std::mem::forget(st);
+    }
+}
+
 /// Held while a device is created or destroyed: NVIDIA's driver crashed in `vkDestroyDevice` while other threads did the same.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -1192,6 +1226,12 @@ impl Vk {
             Default::default(),
             Default::default(),
         );
+        #[cfg(target_os = "linux")]
+        if drv.driver_id == vk::DriverId::NVIDIA_PROPRIETARY {
+            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|w| w.strong_count() > 0);
+            open.push(Arc::downgrade(&v.0));
+        }
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         let t = iq_tables().0;
@@ -1704,6 +1744,12 @@ impl Inner {
             eprintln!("vk stats {name} {spec:?}: {}", v.collect::<Vec<_>>().join(", "));
         }
         st.pipes.insert((name, spec.to_vec()), p);
+        // Exit handlers run last in, first out, and the driver's compiler sets up some of its own with the first pipelines it optimizes.
+        #[cfg(target_os = "linux")]
+        if !OPEN.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            unsafe extern "C" { fn atexit(f: extern "C" fn()) -> std::ffi::c_int; }
+            unsafe { atexit(close_at_exit) };
+        }
         Ok(p)
     }
 }
