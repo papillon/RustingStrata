@@ -58,6 +58,13 @@ extern "C" __global__ void shared_center(const H *src,const float *mean,float *o
     int col=blockIdx.y*256+threadIdx.x, pos=start+blockIdx.x;
     out[blockIdx.x*512+col]=to_float(read_input(src,pos*512+col,mode))-(key?rotated(mean,col,pos):mean[col]);
 }
+// The exact reply buffer starts with four sink rows, followed by rows
+// beginning at the current absolute base. RoPE uses absolute positions.
+extern "C" __global__ void shared_center_suffix(const H *src,const float *mean,float *out,int start,int key,unsigned base) {
+    int col=blockIdx.y*256+threadIdx.x, row=start+blockIdx.x;
+    int pos=base+(row-4);
+    out[blockIdx.x*512+col]=to_float(src[row*512+col])-(key?rotated(mean,col,pos):mean[col]);
+}
 extern "C" __global__ void shared_pack(const float *src,U *dst,int start,unsigned width) {
     int j=blockIdx.x*blockDim.x+threadIdx.x;
     dst[(start-4)*width+j]=quantize(src[2*j])|(quantize(src[2*j+1])<<4);

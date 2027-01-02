@@ -46,6 +46,8 @@ struct Encoder<'a> {
     keep: Kernel,
     project: Projector<'a>,
     center: Kernel,
+    // Native KV format for prefill, absolute origin for the FP16 reply kernel.
+    center_arg: u32,
     pack: Kernel,
     unpack: Kernel,
     weights: Buf,
@@ -85,6 +87,7 @@ impl<'a> Stage<'a> {
                 Program::Vulkan => Projector::Vulkan(g.vulkan_device().unwrap()),
             },
             center: module.load_function("shared_center")?,
+            center_arg: input.mode,
             pack: module.load_function("shared_pack")?,
             unpack: module.load_function("shared_global")?,
             weights: g.alloc(SIZE - DEC)?,
@@ -205,7 +208,7 @@ fn encode(
                 enc.x.addr(),
                 start as i32,
                 (p % 2 == 0) as i32,
-                enc.input.mode
+                enc.center_arg
             );
             let offset = if band.is_some() {
                 W * G + p * WIDTH * B
@@ -504,6 +507,82 @@ impl Direct {
         );
         Ok(())
     }
+    /// Fold a complete tile of old reply entries into the packed prefix.
+    /// The newest TAIL rows and the four original sinks stay in half precision.
+    pub(super) fn roll(&mut self, g: &dyn Backend, pos: usize, data: &[u8]) -> Result<()> {
+        if pos < self.base as usize + TAIL + TILE {
+            return Ok(());
+        }
+        ensure!(
+            pos == self.base as usize + TAIL + TILE
+                && self.exact.len() == PLANES
+                && self.bands.len() == 5
+                && g.cuda_device().is_some(),
+            "invalid rolling KVBits state"
+        );
+        g.sync()?;
+        g.graph_clear()?;
+        let mut stage = Stage::new(
+            g,
+            data,
+            Input {
+                mode: 0,
+                bytes: ROW,
+            },
+            SINKS + TILE,
+            0,
+        )?;
+        // The suffix kernel takes an absolute position instead of a KV format.
+        stage.enc.center = stage.module.load_function("shared_center_suffix")?;
+        stage.enc.center_arg = self.base as u32;
+        let src: Vec<_> = self.exact.iter().cloned().map(Some).collect();
+        let owners = [0; PLANES];
+        for band in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+            if band.is_some() {
+                stage.bands.push(g.alloc(TILE * B / 2)?);
+            }
+            encode(
+                std::slice::from_ref(&stage),
+                &owners,
+                &src,
+                band,
+                SINKS + TILE,
+            )?;
+        }
+        g.sync()?;
+        let Stage {
+            global,
+            bands,
+            enc,
+            weights,
+            ..
+        } = stage;
+        drop((enc, weights));
+        g.sync_freed()?;
+        // Grow one plane at a time so long prompts need at most one extra band.
+        for (old, block) in std::iter::once(&mut self.global)
+            .chain(&mut self.bands)
+            .zip(std::iter::once(global).chain(bands))
+        {
+            let extended = g.alloc(old.len() + block.len())?;
+            g.dtod(old, 0, &extended, 0, old.len())?;
+            g.dtod(&block, 0, &extended, old.len(), block.len())?;
+            *old = extended;
+            g.sync_freed()?;
+        }
+        // Non-overlapping ranges. Keep capacity for reuse on the next tile.
+        for plane in &self.exact {
+            g.dtod(plane, (SINKS + TILE) * ROW, plane, SINKS * ROW, TAIL * ROW)?;
+        }
+        self.base += TILE as i32;
+        crate::say!(
+            "KV codec: rolled {} rows, {} packed tokens",
+            TILE,
+            self.base as usize - SINKS
+        );
+        Ok(())
+    }
+
     /// Grow the exact suffix as tokens arrive, independent of the configured context.
     pub(super) fn reserve(&mut self, g: &dyn Backend, pos: usize, ctx: usize) -> Result<()> {
         let need = SINKS + pos - self.base as usize + 1;
@@ -850,6 +929,105 @@ fn split_projection_matches_single_device() -> Result<()> {
             let b = s.g.get::<u8>(actual, 0, actual.len())?;
             assert!(a == b, "different codes in split projection");
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA and NVRTC"]
+fn rolling_matches_one_shot_with_absolute_rope() -> Result<()> {
+    let g: &dyn Backend = &crate::cuda::Gpu::new(0)?;
+    let mut data = vec![0u8; SIZE];
+    let mut src = Vec::new();
+    let base = SINKS + TILE;
+    let end = base + 2 * TILE;
+    for p in 0..PLANES {
+        // Nonzero means make a position reset visible in the packed keys.
+        let bias = (p * WIDTH) * 4;
+        data[bias..bias + 4].copy_from_slice(&0.75f32.to_le_bytes());
+        for (start, rank) in [(p * WIDTH * G, G), (W * G + p * WIDTH * B, B)] {
+            for j in 0..rank {
+                let offset = DEC + 4 * (start + (j % WIDTH) * rank + j);
+                data[offset..offset + 4].copy_from_slice(&0.5f32.to_le_bytes());
+            }
+        }
+        let v = (0..(end + TAIL) * WIDTH)
+            .map(|i| 0x3000u16 + ((i * 13 + p * 17) % 4096) as u16)
+            .collect::<Vec<_>>();
+        let b = g.alloc(v.len() * 2)?;
+        g.put(&v, &b, 0)?;
+        src.push(Some(b));
+    }
+    let pack = |until| -> Result<Direct> {
+        let mut stage = Stage::new(
+            g,
+            &data,
+            Input {
+                mode: 0,
+                bytes: ROW,
+            },
+            until,
+            0,
+        )?;
+        for b in src.iter().flatten() {
+            stage.keep(b, until, TILE)?;
+        }
+        encode(
+            std::slice::from_ref(&stage),
+            &[0; PLANES],
+            &src,
+            None,
+            until,
+        )?;
+        for pair in 0..5 {
+            stage.bands.push(g.alloc((until - SINKS) * B / 2)?);
+            encode(
+                std::slice::from_ref(&stage),
+                &[0; PLANES],
+                &src,
+                Some(pair),
+                until,
+            )?;
+        }
+        stage.finish(until, 16)
+    };
+    let mut cache = pack(base)?;
+    for start in [base, base + TILE] {
+        let pos = start + TAIL + TILE;
+        for t in (start + TAIL)..pos {
+            cache.reserve(g, t, end + TAIL + 1)?;
+        }
+        for (b, raw) in cache.exact.iter().zip(src.iter().flatten()) {
+            g.dtod(
+                raw,
+                (start + TAIL) * ROW,
+                b,
+                (SINKS + TAIL) * ROW,
+                TILE * ROW,
+            )?;
+        }
+        cache.roll(g, pos - 1, &data)?;
+        assert_eq!(cache.base as usize, start);
+        cache.roll(g, pos, &data)?;
+        assert_eq!(cache.base as usize, start + TILE);
+    }
+    let reference = pack(end)?;
+    for (a, b) in std::iter::once(&cache.global)
+        .chain(&cache.bands)
+        .zip(std::iter::once(&reference.global).chain(&reference.bands))
+    {
+        assert_eq!(a.len(), b.len());
+        assert!(
+            g.get::<u8>(a, 0, a.len())? == g.get::<u8>(b, 0, b.len())?,
+            "packed prefix mismatch"
+        );
+    }
+    let n = (SINKS + TAIL) * ROW;
+    for (a, b) in cache.exact.iter().zip(&reference.exact) {
+        assert!(
+            g.get::<u8>(a, 0, n)? == g.get::<u8>(b, 0, n)?,
+            "exact rows mismatch"
+        );
     }
     Ok(())
 }

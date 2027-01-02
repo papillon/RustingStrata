@@ -303,6 +303,11 @@ impl GpuModel<'_> {
         decode: impl FnOnce(&mut dyn FnMut(u32) -> Result<Vec<f32>>, usize) -> Result<T>,
     ) -> Result<T> {
         self.validate_codec(codec)?;
+        let rolling = std::env::var_os("STRATA_CODEC_ROLLING").is_some();
+        ensure!(
+            !rolling || (self.next.is_none() && self.gpu.cuda_device().is_some()),
+            "experimental rolling KVBits needs one CUDA device"
+        );
         ensure!(
             self.pos > SINKS + TAIL && self.pos < self.ctx,
             "invalid codec prompt length"
@@ -373,6 +378,9 @@ impl GpuModel<'_> {
                     let mut part = Some(&mut *m);
                     while let Some(stage) = part {
                         if let Some(cache) = &mut stage.qwen4_direct {
+                            if rolling {
+                                cache.roll(&*stage.gpu, stage.pos, &codec.data)?;
+                            }
                             cache.reserve(&*stage.gpu, stage.pos, stage.ctx)?;
                         }
                         part = stage.next.as_deref_mut();
@@ -385,6 +393,9 @@ impl GpuModel<'_> {
         let mut part = Some(&mut *m);
         while let Some(stage) = part {
             stage.gpu.sync()?;
+            if let Some(cache) = &stage.qwen4_direct {
+                crate::detail!("KV codec: final cache bytes {}", cache.bytes());
+            }
             stage.qwen4_direct = None;
             stage.gpu.sync_freed()?;
             part = stage.next.as_deref_mut();

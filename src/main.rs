@@ -20,6 +20,8 @@ use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Or
 mod stream_cli;
 #[cfg(test)]
 mod pipe_tests;
+#[cfg(test)]
+mod codec_tests;
 
 #[derive(Parser)]
 #[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]

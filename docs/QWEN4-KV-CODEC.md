@@ -93,6 +93,19 @@ last 128 positions into F16 for decode. This preserves the precision of
 the prefill cache, including any quantization error. Reply tokens use F16.
 Prompts of 132 tokens or fewer use the selected cache without packing.
 
+### Experimental rolling compression
+
+In a build from main, set `STRATA_CODEC_ROLLING=1` on
+one CUDA GPU. After each 1,024 new positions, the next decode step packs
+the oldest 1,024 entries of the FP16 suffix. The first four and newest 128
+remain in FP16. This also applies to the last 128 entries of the original
+prompt as they age out. The prefill allocation is unchanged.
+
+This experiment needs temporary GPU memory for the encoder and for
+growing the packed buffers. It can pause generation at each boundary.
+Look for `KV codec: rolled` in the log. Unset the variable to disable it.
+The v1.9.7 binaries only pack once at the end of prefill.
+
 ## When it helps
 
 - Allow space for the selected prefill cache and packing workspace. The
