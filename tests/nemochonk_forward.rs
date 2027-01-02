@@ -893,15 +893,16 @@ fn dense_fp8_repack_matches_bf16() {
     }).collect();
     let run = |g: &Gguf| {
         let mut m = NemoModel::new(g).unwrap();
-        let mut out = vec![m.prefill(&toks(2300, 5)).unwrap()];
+        // Both prompts before the decode tokens: those sum in another order with each format (4e-7), and the GEMMs of a prompt
+        // after them round their rows to f16, which turns any such difference into about 1e-4.
+        let mut out = vec![m.prefill(&toks(2300, 5)).unwrap(), m.prefill(&toks(60, 9)).unwrap()];
         for t in 0..4 { out.push(m.step(40 + 5 * t).unwrap()); }
-        out.push(m.prefill(&toks(60, 9)).unwrap());
         out
     };
     let same = |what: &str, a: &[Vec<f32>], b: &[Vec<f32>]| for (i, (a, b)) in a.iter().zip(b).enumerate() {
         let (d, n) = (apart(a, b), a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count());
         eprintln!("{what}, step {i}: {n} of {VOCAB} logits differ, {d:.2e} of the range");
-        assert!(a.iter().all(|x| x.is_finite()) && d <= 1e-4, "{what}, step {i}: {d}");
+        assert!(a.iter().all(|x| x.is_finite()) && d <= 1e-5, "{what}, step {i}: {d}");
     };
     // SAFETY: ENV_LOCK held.
     let bf16 = |g: &Gguf| {
