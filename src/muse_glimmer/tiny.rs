@@ -797,7 +797,6 @@ fn gpu_forward_parity_when_supported() {
         }
 
         let _lock = env_lock();
-        crate::deepseek::mat::dev::free();
         let chunk_str = GPU_CHUNK.to_string();
         let _env = EnvGuard::new(&[
             ("STRATA_DS_GPU", Some("1")),
@@ -805,6 +804,8 @@ fn gpu_forward_parity_when_supported() {
             ("STRATA_MUSE_DEV", Some("1")),
             ("STRATA_MUSE_CHUNK", Some(&chunk_str)),
         ]);
+        // After the variables are set: a test beside this one may ask for the device at any time, and without them it stays closed for both.
+        crate::deepseek::mat::dev::free();
 
         let mut gm = MuseModel::new(&g).expect("load GPU MuseModel");
         assert!(
