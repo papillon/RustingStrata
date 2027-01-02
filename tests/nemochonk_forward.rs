@@ -420,6 +420,7 @@ fn backend_open() -> bool {
 /// by default it is 80 % of the free VRAM, which the card's prompt path reserves for however small a model.
 fn fresh() -> std::sync::MutexGuard<'static, ()> {
     let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rusting_strata::vulkan::OWN_COUNT.store(false, std::sync::atomic::Ordering::Relaxed);
     rusting_strata::deepseek::mat::dev_free();
     rusting_strata::deepseek::mat::dev_set_margin(&[0]);
     // SAFETY: ENV_LOCK held, and no model is loaded.
@@ -1211,11 +1212,11 @@ fn prompt_in_pieces_plans_the_card_for_its_end() {
 
 /// `--chunk` on the card's path: 8192 tokens without it, halved below that as the card gets fuller, down to 1024; N
 /// tokens with `--chunk N`, however full the card is; and up to the given most with `dynamic`, from the borrowed expert
-/// cache with `--arena`. Every size gives the logits of the first (`gpu_prompt_path_matches_host` has the host's). The host path's chunk is 1024
-/// unless one was given.
+/// cache with `--arena`. Every size gives the logits of the first, and at four places past 8000 tokens the host's: no other test compares
+/// the card with it that deep. The default path's chunk is 1024 unless one was given.
 #[test]
 fn the_chunk_follows_the_option_and_the_room_on_the_card() {
-    use rusting_strata::nemochonk::forward::{dev_chunk_lent, dev_chunks, set_chunk, Chunk};
+    use rusting_strata::nemochonk::forward::{dev_chunk_lent, dev_chunk_tokens, dev_chunks, set_chunk, Chunk};
     let _env = fresh();
     let Some(bk) = card() else { return };
     let dir = std::env::temp_dir().join(format!("strata_nemochonk_chunk_{}", std::process::id()));
@@ -1231,21 +1232,17 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     }
     let prompt = toks(17000, 1);
     let margin = |m: usize| rusting_strata::deepseek::mat::dev_set_margin(&[m]);
-    // Leaves `mib` MiB of the card's room as it is now.
-    // The driver counts freed memory as free only after a while: the room is measured once it stands still.
-    let leave = |mib: usize| {
+    // Leaves `mib` MiB of the card's room as it is now, until `free`. Meanwhile only this process's own count holds: the driver's also moves
+    // with other programs, and on NVIDIA by up to 188 MiB on its own, which would change the room in the middle of a prompt.
+    let own = |on: bool| rusting_strata::vulkan::OWN_COUNT.store(on, std::sync::atomic::Ordering::Relaxed);
+    // The rows of the session before go first: the next one would find their room on top.
+    let leave = |m: &mut NemoModel, mib: usize| {
+        m.reset();
         margin(0);
-        let full = rusting_strata::deepseek::mat::dev_full_margin;
-        let (first, t0) = (full(), std::time::Instant::now());
-        let (mut room, mut since) = (first, t0);
-        while since.elapsed().as_millis() < 200 && t0.elapsed().as_secs() < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            let now = full();
-            if now != room { (room, since) = (now, std::time::Instant::now()); }
-        }
-        if room != first { eprintln!("the free VRAM moved by {} KiB in {} ms", (room as i64 - first as i64) >> 10, (since - t0).as_millis()); }
-        margin(room - (mib << 20));
+        own(true);
+        margin(rusting_strata::deepseek::mat::dev_full_margin() - (mib << 20));
     };
+    let free = || { margin(0); own(false); };
     rusting_strata::deepseek::mat::dev_free();
     let g = Gguf::open(&path).unwrap();
     // One session a prompt, ended by a decode token: the card's buffers go with it.
@@ -1266,31 +1263,54 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     let (size, want) = read(&mut m);
     assert_eq!((size, dev_chunks() - before), (8192, 3));
     let same = |l: &[f32], what: &str| { let d = apart(l, &want); assert!(d <= 0.01, "{what}: {d} of the range apart"); };
-    // NVIDIA's driver moves its count of free VRAM by up to 170 MiB while this process holds the same: less than that
-    // cannot be left there on purpose.
-    let steady = rusting_strata::deepseek::mat::dev_stats().is_some_and(|s| s.1.contains("RADV"));
-    let tightest = |mib: usize| if steady { mib } else { mib.max(250) };
-    let mut sizes = vec![];
-    for mib in [500usize, 250, 180, 40].into_iter().filter(|&m| tightest(m) == m) {
-        leave(mib);
+    // The card reads the prompt, and some hundred tokens across 8192, 12000 and 16384 keys and at the end the host reads as well, from the
+    // same checkpoint. In two pieces, so that the second reads the rows of the first.
+    const HOST: [&str; 3] = ["STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NOGPUATT", "STRATA_NEMO_NOFUSE"];
+    m.reset();
+    for (from, to) in [(8042, 8342), (11850, 12150), (16234, 16534), (16700, 17000)] {
+        let at = m.toks.len();
+        m.prefill(&prompt[at..from]).unwrap();
+        let kept = m.checkpoint();
+        let pieces = |m: &mut NemoModel| [from..from + 150, from + 150..to].map(|r| m.prefill(&prompt[r]).unwrap());
         let before = dev_chunks();
+        // SAFETY: ENV_LOCK held.
+        unsafe { std::env::remove_var("STRATA_NEMO_FAST"); for v in HOST { std::env::set_var(v, "1"); } }
+        let host = pieces(&mut m);
+        unsafe { std::env::set_var("STRATA_NEMO_FAST", "1"); for v in HOST { std::env::remove_var(v); } }
+        assert_eq!(dev_chunks(), before, "tokens {from} to {to} on the host");
+        m.restore(&kept);
+        let card = pieces(&mut m);
+        assert_eq!(dev_chunks(), before + 2, "tokens {from} to {to} on the card");
+        let far: Vec<f32> = card.iter().zip(&host).map(|(a, b)| apart(a, b)).collect();
+        eprintln!("tokens {from} to {to}: the card and the host differ by {far:?} of the range");
+        assert!(far.iter().all(|&d| d <= 0.01), "tokens {from} to {to}: the card and the host differ by {far:?} of the range");
+        if to == prompt.len() { same(&card[1], "from checkpoint to checkpoint"); }
+    }
+    // Well between two sizes the size is given, and one for the whole prompt. Right beside where it halves (about 375, 265 and 205 MiB) it may halve
+    // in the middle of the prompt, as the rows of the later chunks take room too, but every token still runs on the card. HIP takes memory in
+    // larger steps, and not the same in every run: only the levels far from those.
+    let mut sizes = vec![];
+    let levels = [(500, Some(8192)), (380, None), (370, None), (315, Some(4096)), (270, None), (260, None), (230, Some(2048)), (210, None), (200, None), (120, Some(1024)), (40, Some(1024))];
+    for (mib, given) in levels.into_iter().filter(|(mib, _)| bk != "hip" || [500, 315, 120].contains(mib)) {
+        leave(&mut m, mib);
+        let (before, tokens) = (dev_chunks(), dev_chunk_tokens());
         let (size, l) = read(&mut m);
-        eprintln!("{mib} MiB left: chunks of {size}, {} on the card", dev_chunks() - before);
+        let (chunks, tokens) = (dev_chunks() - before, dev_chunk_tokens() - tokens);
+        eprintln!("{mib} MiB left: chunks of {size}, {chunks} on the card");
         same(&l, &format!("{mib} MiB left"));
-        if size > 1024 { assert_eq!(dev_chunks() - before, prompt.len().div_ceil(size), "{mib} MiB left: every chunk on the card, all of one size"); }
+        assert_eq!(tokens, prompt.len(), "{mib} MiB left: tokens of the prompt on the card");
+        if let Some(g) = given { assert_eq!((size, chunks), (g, prompt.len().div_ceil(g)), "{mib} MiB left: every chunk on the card, all of one size"); }
         sizes.push(size);
     }
-    if steady {
-        assert!(sizes.is_sorted_by(|a, b| a >= b) && sizes.contains(&4096) && sizes.contains(&2048) && sizes.ends_with(&[1024]), "{sizes:?}");
-    } else { assert!(sizes[0] == 8192 && sizes[1] < 8192, "{sizes:?}"); }
+    assert!(sizes.is_sorted_by(|a, b| a >= b), "{sizes:?}");
     set_chunk(Chunk::Fixed(4096));
     let (size, l) = read(&mut m);
     assert_eq!(size, 4096, "--chunk N is not halved");
     same(&l, "--chunk 4096 without room");
     set_chunk(Chunk::Dynamic(16384));
-    leave(tightest(140));
+    leave(&mut m, 140);
     let tight = read(&mut m).0;
-    margin(0);
+    free();
     let (size, l) = read(&mut m);
     assert!(tight < 8192 && size == 16384, "dynamic: {tight} on a full card, {size} on a free one");
     same(&l, "dynamic");
@@ -1302,7 +1322,7 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     unsafe { std::env::remove_var("STRATA_NEMO_CHUNK") };
     // The pieces of a server's prompt keep one size.
     set_chunk(Chunk::Unset);
-    leave(tightest(140));
+    leave(&mut m, 140);
     m.reset();
     m.expect_prompt(prompt.len());
     m.prefill(&prompt[..8500]).unwrap();
@@ -1310,7 +1330,7 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     let l = m.prefill(&prompt[8500..]).unwrap();
     assert!(first < 8192 && m.chunk_size() == first, "{first}, then {}", m.chunk_size());
     same(&l, "in pieces");
-    margin(0);
+    free();
     drop(m);
     rusting_strata::deepseek::mat::dev_free();
     let ga = Gguf::open_with_moe_options(&path, rusting_strata::gguf::MoeOptions { arena: true, ..Default::default() }).unwrap();
@@ -1320,9 +1340,9 @@ fn the_chunk_follows_the_option_and_the_room_on_the_card() {
     let (size, l) = read(&mut m);
     assert!(size == 16384 && dev_chunk_lent() > before, "with --arena: {size}, {} layers borrowed", dev_chunk_lent() - before);
     same(&l, "dynamic with --arena");
-    leave(tightest(100));
+    leave(&mut m, 100);
     let (size, l) = read(&mut m);
-    margin(0);
+    free();
     eprintln!("with --arena, 100 MiB left: chunks of {size}");
     same(&l, "dynamic with --arena on a full card");
     drop(m);

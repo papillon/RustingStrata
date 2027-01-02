@@ -1958,7 +1958,10 @@ impl Backend for Gpu {
         (unsafe { (self.hip.mem_get_info)(&mut free, &mut total) } == ffi::HIP_SUCCESS).then(|| total.saturating_sub(free))
     }
 
-    fn free_now(&self) -> Option<usize> { drm_free(self.mem_info().ok()?.1, self.pci.as_deref()) }
+    fn free_now(&self) -> Option<usize> {
+        if crate::vulkan::OWN_COUNT.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+        drm_free(self.mem_info().ok()?.1, self.pci.as_deref())
+    }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
 

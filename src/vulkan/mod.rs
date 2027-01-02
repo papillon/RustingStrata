@@ -669,6 +669,10 @@ impl Drop for Mem {
 /// For tests: the backend binds no memory in portions, as on a device without sparse buffers.
 #[doc(hidden)]
 pub static NO_PORTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// For tests: `Backend::free_now` says nothing, on HIP too, so the room on the card is what this process counts. The driver's count
+/// also moves with other programs, and NVIDIA's on its own.
+#[doc(hidden)]
+pub static OWN_COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A sparse buffer with memory bound under it from its start (`Backend::portions`), each piece (offset, bytes) an
 /// allocation of its own.
@@ -2614,7 +2618,7 @@ impl Backend for Vk {
     }
 
     fn freed_recent(&self) -> usize { self.0.freed.sum_at(std::time::Instant::now()) }
-    fn free_now(&self) -> Option<usize> { (self.0.budget && !self.0.igpu).then(|| self.0.free_now()) }
+    fn free_now(&self) -> Option<usize> { (self.0.budget && !self.0.igpu && !OWN_COUNT.load(std::sync::atomic::Ordering::Relaxed)).then(|| self.0.free_now()) }
     /// `VK_EXT_memory_budget`'s usage of the device-local heaps (not on an iGPU).
     fn mem_used(&self) -> Option<usize> {
         if !self.0.budget || self.0.igpu { return None; }

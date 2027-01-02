@@ -321,6 +321,11 @@ static DEV_ATT_KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// so far in this process.
 pub fn dev_attn_kept() -> usize { DEV_ATT_KEPT.load(std::sync::atomic::Ordering::Relaxed) }
 
+static DEV_TOKENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The tokens of the prompt chunks that `dev_chunks` counts.
+pub fn dev_chunk_tokens() -> usize { DEV_TOKENS.load(std::sync::atomic::Ordering::Relaxed) }
+
 /// A small tensor as f32 values, read from the host map (a GPU copy of it would never be used).
 fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let m = Mat::load_host(g, name)?;
@@ -1742,7 +1747,7 @@ impl<'a> NemoModel<'a> {
         // A prompt chunk with every dense matrix in VRAM: the streams and activations stay on the card.
         if gpu_chunk && self.ndev.is_some() && nt >= gpu_moe_min() && card_prompt() && !self.all_logits {
             self.chunk_ready(nt, p0)?;
-            if let Some(l) = self.forward_chunk_dev(toks, want, p0, t0) { return Ok(l); }
+            if let Some(l) = self.forward_chunk_dev(toks, want, p0, t0) { DEV_TOKENS.fetch_add(nt, std::sync::atomic::Ordering::Relaxed); return Ok(l); }
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| crate::say!("warning: nemochonk: the card has no room for a prompt chunk of {nt} tokens, its layers run one by one through host memory (a smaller --chunk or --ctx leaves room)"));
         }
