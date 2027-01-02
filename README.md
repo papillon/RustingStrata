@@ -29,6 +29,7 @@ See the [support table](docs/MODELS.md#architectures) for GPU compatibility, dec
 - Qwen4-35B-A3B [UD-Q4_K_M](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec)
 - Qwen4-35B-A3B [UD-Q5_K_M](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q5-K-M-codec)
 - Qwen4-35B-A3B [UD-Q6_K](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q6-K-codec)
+- [AtomicChat Qwen4-35B-A3B Uncensored](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-Uncensored-codec) · IQ2_XXS, IQ2_XS, IQ3_S, IQ4_XS, Q4_K_M, Q5_K_M and Q6_K
 
 Match the codec to your GGUF. For a local GPU split, see [multi-GPU serving](docs/QWEN4-KV-CODEC.md#split-a-model-across-local-gpus). Older prompt tokens use 2 KiB each during decode, down from 20 KiB in F16.
 Codec prefill defaults to Q8. Use `--kv q4` to save more space or `--kv f16` for the original path.

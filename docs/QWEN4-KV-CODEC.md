@@ -1,7 +1,21 @@
 # Serve Qwen4 with a smaller KV cache
 
-Pick the codec for the exact Unsloth GGUF you have. Each model page links
+Match both the publisher and the quantization. Each model page links
 both shards, the codec file, checksums and measurements.
+
+For [AtomicChat Qwen4-35B-A3B Uncensored](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-Uncensored-codec),
+choose the matching AD variant from IQ2_XXS, IQ2_XS, IQ3_S, IQ4_XS,
+Q4_K_M, Q5_K_M and Q6_K. Keep both shards together. For example,
+to serve the AtomicChat Q4_K_M variant with RustingStrata v1.9.7 or newer, run
+
+```bash
+rustingstrata serve \
+  --model Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf \
+  --kv-codec Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.kvb \
+  --ctx 8192 --alias qwen4
+```
+
+For Unsloth weights, use the matching UD codec below.
 
 | Qwen4-35B-A3B weights | Codec |
 |---|---|
