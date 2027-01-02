@@ -396,11 +396,14 @@ fn backend_open() -> bool {
 }
 
 /// The tests of this file one at a time, each on a device opened anew: scratch an earlier one grew, or the margin one left as it
-/// panicked, would decide what fits.
+/// panicked, would decide what fits. The weight budget is 0.5 GB, many times the largest of these models, unless the test sets its own:
+/// by default it is 80 % of the free VRAM, which the card's prompt path reserves for however small a model.
 fn fresh() -> std::sync::MutexGuard<'static, ()> {
     let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     rusting_strata::deepseek::mat::dev_free();
     rusting_strata::deepseek::mat::dev_set_margin(&[0]);
+    // SAFETY: ENV_LOCK held, and no model is loaded.
+    unsafe { std::env::set_var("STRATA_DS_GPU_EXPERTS", "0.5") };
     env
 }
 
