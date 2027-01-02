@@ -1681,11 +1681,13 @@ fn moe_combine_ungated_shared_multitoken() {
     }
 }
 
-/// The CPU expert round trip: moe_route, a host thread answering through the mailbox, moe_combine. On
-/// Vulkan an unanswered request then ends in an error, not a hang (CUDA traps, which kills the context).
+/// The CPU expert round trip: moe_route, a host thread answering through the mailbox, moe_combine. On Vulkan a combine gives up
+/// when the answer takes too long, which happens beside other tests too: it adds nothing, `stalled()` says so, and the combine
+/// runs again once the answer is there, as in `GpuModel::finish`. The last round answers that late on purpose. Without
+/// conditional rendering such a round ends in an error, not a hang (CUDA traps, which kills the context).
 #[test]
 fn moe_mailbox_round_trip() {
-    use rusting_strata::cpu_worker::{DONE, IDS, Mailbox, NTOK, REQ, SKIP};
+    use rusting_strata::cpu_worker::{DONE, IDS, Mailbox, NTOK, REQ, SKIP, VERDICT};
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         eprintln!("backend {bk}");
@@ -1747,6 +1749,29 @@ fn moe_mailbox_round_trip() {
             gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), combine_mb, lay.y(), step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
+        // After a stall: wait for the answer to `seq`, take the verdict back, run the combine again.
+        let resume = |seq: u32| {
+            let t0 = std::time::Instant::now();
+            while unsafe { at(DONE).read_volatile() } != seq { assert!(t0.elapsed().as_secs() < 10, "no answer"); std::hint::spin_loop(); }
+            unsafe { at(VERDICT).write_volatile(0) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y(), step.addr(), slots.addr(), n, t).unwrap();
+            gpu.sync().unwrap();
+            assert!(!gpu.stalled(), "the combine gave up with the answer there");
+        };
+        // What a round with the activations `hs` adds to x, checked against the card's x.
+        let check = |want: &mut [f32], hs: &[f32], seq: i32| {
+            let got = down::<f32>(gpu, &dx);
+            for tk in 0..t {
+                for i in 0..n {
+                    want[tk * n + i] += sh[tk * n + i] / (1.0 + (-sg[tk]).exp());
+                    for j in tk * k..(tk + 1) * k {
+                        want[tk * n + i] += wts[j] * if table[ids[j] as usize] >= 0 { ye[j * n + i] } else { hs[tk * n + i] };
+                    }
+                    assert!((got[tk * n + i] - want[tk * n + i]).abs() < 1e-4, "round {seq} token {tk} {i}: {} vs {}", got[tk * n + i], want[tk * n + i]);
+                }
+            }
+        };
         // Rounds with new activations: stale mailbox reads would show.
         let mut want = x0.clone();
         for seq in 1..4 {
@@ -1763,7 +1788,12 @@ fn moe_mailbox_round_trip() {
                     }
                     answer(seq as u32);
                 });
+                let t0 = std::time::Instant::now();
                 ops(&step, seq as u32).unwrap();
+                if gpu.stalled() {
+                    eprintln!("round {seq}: the combine gave up after {:.2} s", t0.elapsed().as_secs_f64());
+                    resume(seq as u32);
+                }
             });
             if explicit {
                 assert_eq!(unsafe { at(DONE).read_volatile() }, seq as u32);
@@ -1773,21 +1803,12 @@ fn moe_mailbox_round_trip() {
                 gpu.sync().unwrap();
                 assert!(!gpu.stalled());
             }
-            let got = down::<f32>(gpu, &dx);
             let (gi, gs, gw) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots), down::<f32>(gpu, &wh));
             for j in 0..k * t {
                 assert_eq!((gi[j], gs[j]), (ids[j], table[ids[j] as usize]), "routing {j}");
                 assert!((gw[j] - if gs[j] >= 0 { wts[j] } else { 0.0 }).abs() < 1e-6, "hit weight {j}");
             }
-            for tk in 0..t {
-                for i in 0..n {
-                    want[tk * n + i] += sh[tk * n + i] / (1.0 + (-sg[tk]).exp());
-                    for j in tk * k..(tk + 1) * k {
-                        want[tk * n + i] += wts[j] * if table[ids[j] as usize] >= 0 { ye[j * n + i] } else { hs[tk * n + i] };
-                    }
-                    assert!((got[tk * n + i] - want[tk * n + i]).abs() < 1e-4, "round {seq} token {tk} {i}: {} vs {}", got[tk * n + i], want[tk * n + i]);
-                }
-            }
+            check(&mut want, &hs, seq);
         }
         // A round with no miss raises only the skip flag on CUDA, HIP and Vulkan.
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
@@ -1826,10 +1847,17 @@ fn moe_mailbox_round_trip() {
                     assert!(gpu.stalled(), "an unanswered combine must report a stall");
                     assert!(!gpu.stalled(), "stalled() clears the flag");
                     assert_eq!(down::<f32>(gpu, &dx), before, "a combine that gave up and the ops after it must not run");
+                    // The answer comes now, with the activations of round 3. With the explicit handoff no combine waits for one.
+                    if !explicit {
+                        answer(5);
+                        resume(5);
+                        check(&mut before.clone(), &h.iter().map(|v| v * 3.0).collect::<Vec<_>>(), 5);
+                    }
                 }
                 Err(e) => assert!(format!("{e}").contains("did not answer"), "{e}"),
             }
             // The next submission runs normally.
+            let before = down::<f32>(gpu, &dx);
             gpu.add(dx.addr(), dx.addr(), n).unwrap();
             gpu.sync().unwrap();
             assert!(!gpu.stalled());
