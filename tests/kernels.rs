@@ -2162,15 +2162,24 @@ fn prompt_gemm_large_tiles_match_short_calls_bit_for_bit() {
 
 /// MXFP8 against the BF16 matrix of the same values, on NemoChonk's dense shapes and rows of 320 and 96 columns: `gemv`,
 /// `gemvn`, `gemvq2` and `gemm_dense` give the BF16 kernels' bits, and a token of a `gemvn` those of its `gemv`.
+/// With `STRATA_NEMO_FAST=1` Vulkan adds the products of a `gemv` in another order on some cards (`gemv_f8`): there it may be
+/// `REORDERED` off (relative L2; 1.4e-7 on an RX 9070 XT), everything else stays the same. Each mode runs in a process of its
+/// own, as the kernels read the variable at every call and other tests run beside this one.
 #[test]
 fn mxfp8_matches_bf16_of_the_same_values() {
-    let shapes = [(9216, 3072), (4098, 3072), (24, 3072), (72, 3072), (128, 3072), (512, 3072), (768, 3072), (3072, 768), (3072, 6144),
-                  (2049, 512), (42, 320), (4097, 96)];
+    const REORDERED: f32 = 1e-6;
+    let Ok(mode) = std::env::var("KERNELS_TEST_MXFP8_FAST") else {
+        for fast in ["0", "1"] { run_isolated_kernel_test("mxfp8_matches_bf16_of_the_same_values", &[("KERNELS_TEST_MXFP8_FAST", fast), ("STRATA_NEMO_FAST", fast)]); }
+        return;
+    };
+    let fast = mode == "1";
+    let mut shapes = vec![(4098, 3072), (768, 3072), (42, 320), (4097, 96)];
+    if !fast { shapes.extend([(9216, 3072), (24, 3072), (72, 3072), (128, 3072), (512, 3072), (3072, 768), (3072, 6144), (2049, 512)]); }
     for (bk, gpu) in common::backends() {
-        if !GgmlType::MXFP8.gpu(bk) { continue; }
+        if !GgmlType::MXFP8.gpu(bk) || fast && bk != "vulkan" { continue; }
         let gpu = &*gpu;
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        for (i, (rows, cols)) in shapes.into_iter().enumerate() {
+        for (i, (rows, cols)) in shapes.iter().copied().enumerate() {
             let mut fp8 = random_tensor(GgmlType::MXFP8, rows, cols, 31 + i as u32);
             for (j, q) in fp8.iter_mut().enumerate() { if j % 33 != 0 && *q & 0x7F == 0x7F { *q ^= 1; } }  // no NaN codes
             let mut v = vec![0f32; rows * cols];
@@ -2180,7 +2189,8 @@ fn mxfp8_matches_bf16_of_the_same_values() {
             let (a, b) = (gpu.upload(&t(GgmlType::MXFP8, &fp8)).unwrap(), gpu.upload(&t(GgmlType::BF16, &bf)).unwrap());
             let same = |got: &[f32], want: &[f32], what: &str| {
                 let d = got.iter().zip(want).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
-                assert!(d == 0 && got.iter().any(|&x| x != 0.0), "{bk} {rows} x {cols} {what}: {d} of {} outputs differ, rel err {}", got.len(), rel_l2(got, want));
+                let near = fast && what == "gemv" && rel_l2(got, want) <= REORDERED;
+                assert!((d == 0 || near) && got.iter().any(|&x| x != 0.0), "{bk} {rows} x {cols} {what}: {d} of {} outputs differ, rel err {:e}", got.len(), rel_l2(got, want));
             };
             // 6 inputs, their rows and the outputs' farther apart than they are wide.
             let (xst, yst) = (cols + 4, rows + 4);
