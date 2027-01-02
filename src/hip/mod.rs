@@ -2051,7 +2051,8 @@ impl Backend for Gpu {
     }
 
     fn copy_join(&self) -> anyhow::Result<()> {
-        if !*STAGE_EARLY { return self.beside_join(); }
+        // The same condition as in `copy_beside`: weight streaming puts its copies on `copyq` without `STAGE_EARLY` too.
+        if !self.copy_beside_overlaps() { return self.beside_join(); }
         if !self.copy_pending.swap(false, std::sync::atomic::Ordering::Relaxed) { return Ok(()) }
         self.use_dev();
         self.hip.check(unsafe { (self.hip.stream_wait_event)(self.stream, self.copy_ev.ev, 0) }, "hipStreamWaitEvent(copy)")
